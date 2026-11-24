@@ -1,0 +1,12 @@
+[package]
+name = "strata-kv"
+version = "0.1.0"
+edition = "2021"
+description = "An educational LSM-tree key-value storage engine"
+license = "MIT"
+
+[dependencies]
+crc32c = "0.6"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,12 @@
+# Cargo build output
+/target
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local database directories created while experimenting
+/data/
+*.wal
