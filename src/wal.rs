@@ -1,5 +1,8 @@
 //! Write-ahead log files: append, sequential replay, and tail repair.
 //!
+//! The database itself no longer truncates a torn tail in place: recovery
+//! rewrites the valid prefix into a fresh file (see the `db` module).
+//!
 //! # When is a write successful?
 //!
 //! [`WalWriter::append`] returns `Ok` only after the encoded record was handed to
@@ -26,11 +29,11 @@
 //!   increase. Corruption is never skipped.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::fsutil::{parent_dir, sync_dir};
+use crate::fsutil::{self, list_numbered_files, parent_dir, sync_dir};
 use crate::options::SyncPolicy;
 use crate::record::{decode, DecodeError, Record};
 
@@ -43,11 +46,11 @@ pub trait LogFile {
 
 impl LogFile for File {
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        Write::write_all(self, buf)
+        fsutil::write_all(self, "wal", buf)
     }
 
     fn sync_data(&mut self) -> io::Result<()> {
-        File::sync_data(self)
+        fsutil::sync_data(self, "wal")
     }
 }
 
@@ -132,12 +135,10 @@ impl WalWriter<File> {
     /// Create a new, empty WAL. Fails if the file already exists. The parent
     /// directory is synced so the new file's name survives a crash (Unix only).
     pub fn create(path: &Path, policy: SyncPolicy) -> Result<Self> {
-        let file = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .open(path)
-            .map_err(Error::io("creating WAL file"))?;
-        file.sync_all().map_err(Error::io("syncing new WAL file"))?;
+        let mut options = OpenOptions::new();
+        options.append(true).create_new(true);
+        let file = fsutil::create_file(path, &options).map_err(Error::io("creating WAL file"))?;
+        fsutil::sync_all(&file, "wal").map_err(Error::io("syncing new WAL file"))?;
         sync_dir(parent_dir(path)).map_err(Error::io("syncing WAL directory"))?;
         Ok(Self::from_parts(file, policy, 0))
     }
@@ -268,8 +269,7 @@ pub fn truncate_to(path: &Path, len: u64) -> Result<()> {
         .open(path)
         .map_err(Error::io("opening WAL for truncation"))?;
     file.set_len(len).map_err(Error::io("truncating WAL"))?;
-    file.sync_all()
-        .map_err(Error::io("syncing truncated WAL"))?;
+    fsutil::sync_all(&file, "wal").map_err(Error::io("syncing truncated WAL"))?;
     Ok(())
 }
 
@@ -280,23 +280,7 @@ pub fn wal_path(dir: &Path, number: u64) -> PathBuf {
 
 /// All WAL files in `dir`, ordered by number.
 pub fn list_wal_files(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir(dir).map_err(Error::io("listing database directory"))? {
-        let entry = entry.map_err(Error::io("reading directory entry"))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(stem) = name.strip_suffix(".wal") else {
-            continue;
-        };
-        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if let Ok(number) = stem.parse::<u64>() {
-            found.push((number, entry.path()));
-        }
-    }
-    found.sort();
-    Ok(found)
+    list_numbered_files(dir, "wal")
 }
 
 #[cfg(test)]

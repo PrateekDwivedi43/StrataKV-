@@ -118,3 +118,43 @@ Phase 1 was scoped by the user as WAL + MemTable + `StrataKV` API + recovery (th
 `flush()` semantics in Phase 1: sync the WAL only. No SSTables exist, so nothing is moved out of the MemTable.
 
 Known limits: the WAL is read fully into memory during replay; WAL files are never rotated or deleted (no flush yet); a failed `put` may still be recovered after restart (standard acknowledged-or-unknown ambiguity, documented in `db.rs`); `sync_dir` is Unix-only.
+
+## Phase 2 outcomes (implemented: SSTables, manifest, flush)
+
+| Item | Outcome |
+|---|---|
+| TD-04 SSTable | Implemented as specified in `src/sstable/mod.rs`, with one refinement: all versions of a user key are kept in a single data block (blocks are cut only at key boundaries), so a point lookup reads one block. A meta block (entry count, sequence range, min/max key) was added for range rejection and manifest cross-checks. No Bloom filter yet. |
+| TD-05 Manifest | Atomically replaced snapshot file, as proposed. Created for new or Phase-1 directories. A missing manifest next to `.sst` files is corruption (a silent reset would delete all data as "orphans"). |
+| TD-08 Flush | **Synchronous, under the writer lock.** Because writers are excluded, the MemTable cannot change during a flush, so no second (immutable) MemTable is needed and no write can be lost; readers capture `(MemTable lookup, table list)` under one lock acquisition and so always see a consistent view. Trade-off: writers stall during flush. Background flush is deferred. |
+| Flush ordering (R9) | table fsync+rename+dir fsync, then new WAL, then manifest replace (commit point), then in-memory swap, then WAL deletion. Crash-tested by simulating each leftover state. |
+| Sync policy for tables | The spec said "sync according to the durability policy". Tables and manifest are **always** fsynced: with `Never`, an unsynced table referenced by a durable manifest plus a deleted WAL could lose long-acknowledged data. `Never` only affects per-write WAL syncs. |
+| Failure handling | Failure before the manifest is replaced: files deleted, state unchanged, `FlushFailed` returned (write already committed). Failure *of* the manifest replace: handle poisoned (the rename may have happened, making the old WAL obsolete on disk). |
+| Options | `max_memtable_bytes` (Phase 1 hard cap, `MemTableFull`) replaced by `memtable_flush_bytes` (flush threshold, default 4 MiB). The cap only existed because flush did not. |
+| Sequence safety | Manifest `last_sequence` keeps sequence numbers monotonic when the WAL is empty after a flush. Recovery checks each table's sequence range is strictly above all older tables' and that WAL records exceed `last_sequence`; the read path relies on this ("first table hit wins"). |
+| Not done | Compaction, Bloom filters, block cache, tombstone GC, iterators, background threads, positional reads (table handle is mutex-guarded), Windows directory sync. |
+
+## Phase 3 outcomes (implemented: recovery and storage correctness)
+
+Full contract and test map: [recovery.md](recovery.md).
+
+### Defects found in the Phase 2 code and fixed
+
+| Defect | Fix |
+|---|---|
+| `flush()` after a failed WAL append or sync installed a new WAL writer, silently lifting the poisoning. Found by fault injection. | Flush refuses when the current writer is poisoned. |
+| A deleted or lost live WAL was replaced silently by a new empty one. | The manifest lists active segments; each must exist. |
+| Sequence gaps (lost records or segments) were accepted. | Recovery requires gapless continuation from `last_sequence`. |
+| Recovery deleted files before it had finished validating. | Two stages: read-only inspection, then commit. |
+| Recovered WAL bytes might exist only in the page cache (failed fsync, or `Never`), so later acknowledged writes could sit behind a hole after power loss. | Live segments are rewritten into fresh fsynced files at open. |
+| The manifest just read might not be durable when old segments were deleted on its authority. | It is republished before any deletion. |
+| Only the immediate parent of a new database directory was synced. | Every newly created level is synced, and the parent on every open. |
+
+### Decisions
+
+| Item | Decision and trade-off |
+|---|---|
+| Manifest v2 (database format version) | Adds levels, file names, key ranges, entry counts and active WAL segments; replaces `log_number`. v1 is rejected rather than migrated: it was never committed or released. |
+| Rewrite vs. in-place truncate | Rewrite. Costs one WAL-sized write per open; in exchange recovery does not depend on the history of fsync calls on the old file. `wal::truncate_to` remains as a public utility but the database no longer calls it. |
+| Fault injection | Thread-local simulator behind the filesystem helpers, active only in Unix unit tests; no feature flag and no public API. Alternative (a filesystem trait threaded through every type) is more invasive. |
+| Property tests | `proptest` added as a dev-dependency (shrinking, case generation). Crash testing stays exhaustive and deterministic rather than random. |
+| TD-12 (platform) | Unchanged: Linux is the reference platform; Windows durability is not provided or tested. |

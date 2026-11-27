@@ -34,13 +34,17 @@ pub enum Error {
     Serialization(EncodeError),
     /// Another process or handle already holds the database directory lock.
     Locked(PathBuf),
-    /// A previous WAL write or sync failed. The on-disk state of the last write is
-    /// unknown, so the database refuses further writes until it is reopened and
-    /// recovered.
+    /// A caller-supplied value violates an API contract (for example, SSTable
+    /// entries added out of order).
+    InvalidArgument(String),
+    /// A WAL write/sync or a manifest publish failed. The on-disk state of the
+    /// last operation is unknown, so the database refuses further writes until it
+    /// is reopened and recovered.
     WalPoisoned,
-    /// The MemTable reached `Options::max_memtable_bytes`. Without SSTable flush
-    /// (not yet implemented) the only remedy is to raise the limit and reopen.
-    MemTableFull { limit: usize },
+    /// The write itself was committed to the WAL (and is applied in memory), but
+    /// the automatic MemTable flush that followed it failed. The database stays
+    /// consistent and will retry the flush on a later write or `flush()` call.
+    FlushFailed(Box<Error>),
     /// The 64-bit sequence space is exhausted.
     SequenceExhausted,
     /// A thread panicked while holding an internal lock.
@@ -91,13 +95,15 @@ impl fmt::Display for Error {
                 "database directory {} is locked by another handle",
                 path.display()
             ),
+            Error::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Error::WalPoisoned => write!(
                 f,
-                "WAL failed earlier; reopen the database to recover before writing again"
+                "a WAL or manifest operation failed earlier; reopen the database to recover before writing again"
             ),
-            Error::MemTableFull { limit } => {
-                write!(f, "memtable reached its limit of {limit} bytes")
-            }
+            Error::FlushFailed(cause) => write!(
+                f,
+                "write committed, but the automatic flush failed: {cause}"
+            ),
             Error::SequenceExhausted => write!(f, "sequence number space exhausted"),
             Error::LockPoisoned => write!(f, "internal lock poisoned by a panicking thread"),
         }
@@ -109,6 +115,7 @@ impl StdError for Error {
         match self {
             Error::Io { source, .. } => Some(source),
             Error::Serialization(err) => Some(err),
+            Error::FlushFailed(cause) => Some(cause.as_ref()),
             _ => None,
         }
     }

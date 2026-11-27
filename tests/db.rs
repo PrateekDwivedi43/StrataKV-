@@ -377,26 +377,11 @@ fn oversized_key_is_rejected_without_consuming_a_sequence_or_breaking_the_db() {
 }
 
 #[test]
-fn memtable_limit_rejects_writes_and_reads_still_work() {
-    let dir = tempfile::tempdir().unwrap();
-    let options = Options {
-        max_memtable_bytes: 300,
-        ..Options::default()
-    };
-    let db = StrataKV::open(dir.path(), options).unwrap();
-    db.put(b"a", b"1").unwrap();
-    let err = db.put(b"b", &[0u8; 400]).unwrap_err();
-    assert!(matches!(err, Error::MemTableFull { limit: 300 }), "{err}");
-    assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
-    assert_eq!(db.get(b"b").unwrap(), None);
-}
-
-#[test]
 fn invalid_configuration_is_reported() {
     let dir = tempfile::tempdir().unwrap();
 
     let zero = Options {
-        max_memtable_bytes: 0,
+        memtable_flush_bytes: 0,
         ..Options::default()
     };
     let err = StrataKV::open(dir.path(), zero).err().unwrap();

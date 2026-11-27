@@ -72,3 +72,11 @@ Phase 2 is intentionally a complete durable store (WAL + memtable, unbounded mem
 - **Phase 5**: `compaction.rs`; property test comparing the engine against a `BTreeMap` model under random put/delete/flush/compact/reopen sequences.
 - **Phase 6**: background threads, snapshots, iterators, concurrent stress tests.
 - **Phase 7**: fault-injecting filesystem, decoder fuzzing, benchmarks.
+
+## Status after Phase 2
+
+Phase 2 (SSTable writer/reader, manifest, synchronous flush, multi-table reads, recovery) is implemented; see "Phase 2 outcomes" in [technical-decisions.md](technical-decisions.md). Next: compaction and tombstone GC (with Bloom filters as a read-path improvement), then background threads, snapshots and iterators.
+
+## Status after Phase 3
+
+Crash recovery and storage correctness are implemented and described in [recovery.md](recovery.md). Fault injection, originally listed under the final hardening phase, was brought forward; decoder fuzzing and benchmarks remain. Compaction is next and must keep the rules at the end of recovery.md.

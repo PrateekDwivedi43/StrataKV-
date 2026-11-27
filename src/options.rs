@@ -29,10 +29,11 @@ pub struct Options {
     pub sync_policy: SyncPolicy,
     /// Create the database directory if it does not exist. Default: `true`.
     pub create_if_missing: bool,
-    /// Writes fail with `Error::MemTableFull` once the MemTable's approximate
-    /// memory use reaches this many bytes. Temporary guard: it exists only because
-    /// SSTable flush does not exist yet. Default: 64 MiB. Must be non-zero.
-    pub max_memtable_bytes: usize,
+    /// When the active MemTable's approximate memory use reaches this many bytes
+    /// after a write, it is flushed to a new SSTable. Default: 4 MiB. Must be
+    /// non-zero. A single entry larger than the threshold is still accepted; it is
+    /// simply flushed right after it is written.
+    pub memtable_flush_bytes: usize,
 }
 
 impl Default for Options {
@@ -40,16 +41,16 @@ impl Default for Options {
         Self {
             sync_policy: SyncPolicy::Always,
             create_if_missing: true,
-            max_memtable_bytes: 64 * 1024 * 1024,
+            memtable_flush_bytes: 4 * 1024 * 1024,
         }
     }
 }
 
 impl Options {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.max_memtable_bytes == 0 {
+        if self.memtable_flush_bytes == 0 {
             return Err(Error::InvalidConfig(
-                "max_memtable_bytes must be greater than zero".into(),
+                "memtable_flush_bytes must be greater than zero".into(),
             ));
         }
         Ok(())
