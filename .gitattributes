@@ -1,0 +1,5 @@
+# Shell scripts must keep Unix line endings to run under bash, whatever the
+# checkout settings.
+*.sh text eol=lf
+# Test fixtures are binary database files.
+*.sst binary

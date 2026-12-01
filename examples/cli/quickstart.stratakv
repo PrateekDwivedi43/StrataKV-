@@ -1,0 +1,29 @@
+# StrataKV quick start. Run with:
+#   stratakv --path ./data < examples/cli/quickstart.stratakv
+
+# Write and read.
+PUT name Prateek
+PUT city "New Delhi"
+PUT note ""
+GET name
+GET city
+GET note
+GET missing
+
+# Move what is in memory into a table file.
+FLUSH
+
+# Replace one value and delete another, then make a second table.
+PUT city Mumbai
+DELETE note
+FLUSH
+
+# Merge the tables, discarding the old city and the deleted note.
+COMPACT
+GET name
+GET city
+GET note
+
+# Written after the last flush: this one is only in the log.
+PUT last "still here after reopening"
+EXIT

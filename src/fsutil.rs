@@ -147,16 +147,28 @@ pub(crate) fn list_numbered_files(dir: &Path, extension: &str) -> Result<Vec<(u6
     Ok(found)
 }
 
-/// Delete every leftover `*.tmp` file (unpublished builds from a crash).
-/// Returns how many were removed.
+/// Whether `name` is a temporary file this engine creates: `MANIFEST.tmp`,
+/// `<digits>.sst.tmp` or `<digits>.wal.tmp`.
+fn is_engine_tmp_file(name: &str) -> bool {
+    let Some(target) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let numbered = |extension: &str| {
+        target
+            .strip_suffix(extension)
+            .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
+    };
+    target == "MANIFEST" || numbered(".sst") || numbered(".wal")
+}
+
+/// Delete the engine's leftover temporary files (unpublished builds from a
+/// crash). Other files, whatever their names, are never touched. Returns how many
+/// were removed.
 pub(crate) fn remove_tmp_files(dir: &Path) -> Result<usize> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).map_err(Error::io("listing database directory"))? {
         let entry = entry.map_err(Error::io("reading directory entry"))?;
-        let is_tmp = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.ends_with(".tmp"));
+        let is_tmp = entry.file_name().to_str().is_some_and(is_engine_tmp_file);
         if is_tmp && entry.path().is_file() {
             found.push(entry.path());
         }

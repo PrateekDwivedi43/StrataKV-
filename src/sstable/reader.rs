@@ -84,6 +84,14 @@ impl TableFile {
     }
 }
 
+/// One entry, borrowing from the block that holds it.
+struct EntryRef<'a> {
+    key: &'a [u8],
+    sequence: u64,
+    /// `None` for a tombstone.
+    value: Option<&'a [u8]>,
+}
+
 /// Bounds-checked little-endian reader over a byte slice.
 struct Cursor<'a> {
     buf: &'a [u8],
@@ -330,21 +338,24 @@ impl SsTable {
         counters
             .block_bytes_read
             .add(u64::from(self.index[block].len));
+        // The block is scanned in place: only the value returned is copied out.
+        // The whole block is validated before the result is used.
+        let raw = self.read_raw(block)?;
         let mut key_present = false;
-        for entry in self.read_block(block)? {
-            match entry.key.as_slice().cmp(key) {
-                std::cmp::Ordering::Less => continue,
-                std::cmp::Ordering::Greater => break,
-                std::cmp::Ordering::Equal => {
-                    key_present = true;
-                    if entry.sequence <= read_sequence {
-                        return Ok(match entry.entry {
-                            Entry::Put(value) => Lookup::Found(value),
-                            Entry::Delete => Lookup::Deleted,
-                        });
-                    }
+        let mut found = None;
+        self.scan_block(block, &raw, |entry| {
+            if found.is_none() && entry.key == key {
+                key_present = true;
+                if entry.sequence <= read_sequence {
+                    found = Some(match entry.value {
+                        Some(value) => Lookup::Found(value.to_vec()),
+                        None => Lookup::Deleted,
+                    });
                 }
             }
+        })?;
+        if let Some(found) = found {
+            return Ok(found);
         }
         if self.filter.is_some() && !key_present {
             counters.filter_false_positives.increment();
@@ -363,13 +374,37 @@ impl SsTable {
         }
     }
 
-    fn read_block(&self, block: usize) -> Result<Vec<MemTableEntry>> {
+    fn read_raw(&self, block: usize) -> Result<Vec<u8>> {
         let index = &self.index[block];
-        let raw = read_exact_at(&self.file, &self.path, index.offset, index.len as usize)?;
-        self.decode_block(block, &raw)
+        read_exact_at(&self.file, &self.path, index.offset, index.len as usize)
     }
 
-    fn decode_block(&self, block: usize, raw: &[u8]) -> Result<Vec<MemTableEntry>> {
+    /// A block as owned entries, for iteration.
+    fn read_block(&self, block: usize) -> Result<Vec<MemTableEntry>> {
+        let raw = self.read_raw(block)?;
+        let mut entries = Vec::new();
+        self.scan_block(block, &raw, |entry| {
+            entries.push(MemTableEntry {
+                key: entry.key.to_vec(),
+                sequence: entry.sequence,
+                entry: match entry.value {
+                    Some(value) => Entry::Put(value.to_vec()),
+                    None => Entry::Delete,
+                },
+            });
+        })?;
+        Ok(entries)
+    }
+
+    /// Verify the checksum and structure of a block, passing each entry to
+    /// `visit` in order. Whatever was visited must be discarded if this returns
+    /// an error.
+    fn scan_block<'a>(
+        &self,
+        block: usize,
+        raw: &'a [u8],
+        mut visit: impl FnMut(EntryRef<'a>),
+    ) -> Result<()> {
         let offset = self.index[block].offset;
         let corrupt = |detail: &str| Error::corruption(&self.path, offset, detail);
 
@@ -386,7 +421,7 @@ impl SsTable {
             return Err(corrupt("data block has no entries"));
         }
 
-        let mut entries: Vec<MemTableEntry> = Vec::new();
+        let mut previous: Option<(&[u8], u64)> = None;
         for _ in 0..count {
             if cur.remaining() < ENTRY_FIXED_LEN {
                 return Err(corrupt("truncated entry header"));
@@ -400,38 +435,42 @@ impl SsTable {
             }
             let key = cur
                 .take(key_len)
-                .ok_or_else(|| corrupt("truncated entry key"))?
-                .to_vec();
+                .ok_or_else(|| corrupt("truncated entry key"))?;
             let value = cur
                 .take(value_len)
                 .ok_or_else(|| corrupt("truncated entry value"))?;
-            let entry = match kind {
-                KIND_PUT => Entry::Put(value.to_vec()),
-                KIND_DELETE if value_len == 0 => Entry::Delete,
+            let value = match kind {
+                KIND_PUT => Some(value),
+                KIND_DELETE if value_len == 0 => None,
                 _ => return Err(corrupt("invalid entry kind")),
             };
             if sequence < self.props.min_sequence || sequence > self.props.max_sequence {
                 return Err(corrupt("entry sequence outside the table's range"));
             }
-            if let Some(prev) = entries.last() {
-                let ordered = key > prev.key || (key == prev.key && sequence < prev.sequence);
-                if !ordered {
-                    return Err(corrupt("entries are out of order"));
+            match previous {
+                None => {
+                    if key != self.index[block].first_key.as_slice() {
+                        return Err(corrupt("block does not start at its indexed key"));
+                    }
+                }
+                Some((last_key, last_sequence)) => {
+                    let ordered = key > last_key || (key == last_key && sequence < last_sequence);
+                    if !ordered {
+                        return Err(corrupt("entries are out of order"));
+                    }
                 }
             }
-            entries.push(MemTableEntry {
+            previous = Some((key, sequence));
+            visit(EntryRef {
                 key,
                 sequence,
-                entry,
+                value,
             });
         }
         if cur.remaining() != 0 {
             return Err(corrupt("unexpected bytes after the last entry"));
         }
-        if entries[0].key != self.index[block].first_key {
-            return Err(corrupt("block does not start at its indexed key"));
-        }
-        Ok(entries)
+        Ok(())
     }
 }
 
@@ -809,6 +848,43 @@ mod tests {
         let err = table.get(b"key00000", u64::MAX).unwrap_err();
         assert!(err.is_corruption(), "{err}");
         assert!(table.iter().any(|e| e.is_err()));
+    }
+
+    /// A lookup validates the whole block, not only the part it needed: damage
+    /// after the wanted key, hidden behind a correct checksum, is still reported.
+    #[test]
+    fn structural_damage_later_in_a_block_fails_the_lookup_of_an_earlier_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![
+            put("a", 1, "1111"),
+            put("m", 2, "2222"),
+            put("z", 3, "3333"),
+        ];
+        let path = build(dir.path(), 1, &rows);
+        let table = SsTable::open(&path).unwrap();
+        let (_, offset, len) = table.index_entries().next().unwrap();
+        let (start, end) = (offset as usize, offset as usize + len as usize);
+        let original = fs::read(&path).unwrap();
+        // The last entry's key, found from the back of the block.
+        let z = start
+            + original[start..end]
+                .iter()
+                .rposition(|&b| b == b'z')
+                .unwrap();
+
+        // Its key becomes "b" (out of order); its kind byte, 5 bytes before the
+        // key, becomes invalid.
+        for (what, at, byte) in [("order", z, b'b'), ("kind", z - 5, 9)] {
+            let mut damaged = original.clone();
+            damaged[at] = byte;
+            let crc = crc32c::crc32c(&damaged[start..end - 4]);
+            damaged[end - 4..end].copy_from_slice(&crc.to_le_bytes());
+            fs::write(&path, damaged).unwrap();
+            let table = SsTable::open(&path).unwrap();
+            let err = table.get(b"a", u64::MAX).expect_err(what);
+            assert!(err.is_corruption(), "{what}: {err}");
+            assert!(!err.to_string().contains("checksum"), "{what}: {err}");
+        }
     }
 
     #[test]

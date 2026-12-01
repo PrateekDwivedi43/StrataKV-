@@ -13,6 +13,8 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
+use crate::error::Result;
+
 /// What a version of a key holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
@@ -54,6 +56,9 @@ pub fn estimated_entry_size(key_len: usize, value_len: usize) -> usize {
         .saturating_add(ENTRY_OVERHEAD)
 }
 
+/// Receives one version from [`MemTable::for_each`]: key, sequence and entry.
+pub type Visitor<'a> = dyn FnMut(&[u8], u64, &Entry) -> Result<()> + 'a;
+
 /// Ordered in-memory store of key versions.
 ///
 /// Implementations are not internally synchronized; the database wraps them in a
@@ -83,6 +88,18 @@ pub trait MemTable: Send + Sync {
 
     /// Copy of all versions ordered by key ascending, then sequence descending.
     fn snapshot(&self) -> Vec<MemTableEntry>;
+
+    /// Pass every version to `visit`, in the order of
+    /// [`snapshot`](Self::snapshot), stopping at the first error.
+    ///
+    /// The default implementation goes through `snapshot`; implementations
+    /// should override it to avoid copying the whole table.
+    fn for_each(&self, visit: &mut Visitor<'_>) -> Result<()> {
+        for version in self.snapshot() {
+            visit(&version.key, version.sequence, &version.entry)?;
+        }
+        Ok(())
+    }
 }
 
 /// [`MemTable`] backed by a `BTreeMap`.
@@ -153,6 +170,13 @@ impl MemTable for BTreeMemTable {
 
     fn max_sequence(&self) -> Option<u64> {
         self.max_sequence
+    }
+
+    fn for_each(&self, visit: &mut Visitor<'_>) -> Result<()> {
+        for ((key, Reverse(sequence)), entry) in &self.map {
+            visit(key, *sequence, entry)?;
+        }
+        Ok(())
     }
 
     fn snapshot(&self) -> Vec<MemTableEntry> {
@@ -252,6 +276,68 @@ mod tests {
                 (b"b".to_vec(), 1),
             ]
         );
+    }
+
+    #[test]
+    fn for_each_matches_the_snapshot_and_stops_at_an_error() {
+        /// Uses the trait's default `for_each`.
+        struct Copying(BTreeMemTable);
+        impl MemTable for Copying {
+            fn put(&mut self, s: u64, k: &[u8], v: &[u8]) {
+                self.0.put(s, k, v)
+            }
+            fn delete(&mut self, s: u64, k: &[u8]) {
+                self.0.delete(s, k)
+            }
+            fn get(&self, k: &[u8], s: u64) -> Lookup {
+                self.0.get(k, s)
+            }
+            fn approximate_memory_usage(&self) -> usize {
+                self.0.approximate_memory_usage()
+            }
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn max_sequence(&self) -> Option<u64> {
+                self.0.max_sequence()
+            }
+            fn snapshot(&self) -> Vec<MemTableEntry> {
+                self.0.snapshot()
+            }
+        }
+
+        let mut table = BTreeMemTable::new();
+        table.put(1, b"b", b"1");
+        table.put(2, b"a", b"2");
+        table.delete(3, b"b");
+        let collect = |table: &dyn MemTable| {
+            let mut seen = Vec::new();
+            table
+                .for_each(&mut |key, sequence, entry| {
+                    seen.push(MemTableEntry {
+                        key: key.to_vec(),
+                        sequence,
+                        entry: entry.clone(),
+                    });
+                    Ok(())
+                })
+                .unwrap();
+            seen
+        };
+        let expected = table.snapshot();
+        assert_eq!(collect(&table), expected);
+        let copying = Copying(table);
+        assert_eq!(collect(&copying), expected);
+
+        for table in [&copying as &dyn MemTable, &copying.0] {
+            let mut calls = 0;
+            let result = table.for_each(&mut |_, _, _| {
+                calls += 1;
+                Err(crate::Error::ShuttingDown)
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]

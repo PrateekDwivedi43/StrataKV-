@@ -1,0 +1,67 @@
+[package]
+name = "strata-kv-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+crc32c = "0.6"
+libfuzzer-sys = "0.4"
+strata-kv = { path = ".." }
+tempfile = "3"
+
+# Keep this crate out of any enclosing workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "wal_record"
+path = "fuzz_targets/wal_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_replay"
+path = "fuzz_targets/wal_replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bloom"
+path = "fuzz_targets/bloom.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstable"
+path = "fuzz_targets/sstable.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "database"
+path = "fuzz_targets/database.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli_command"
+path = "fuzz_targets/cli_command.rs"
+test = false
+doc = false
+bench = false

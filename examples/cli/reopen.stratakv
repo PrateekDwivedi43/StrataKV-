@@ -1,0 +1,5 @@
+# Run after quickstart.stratakv, on the same directory.
+GET name
+GET city
+GET note
+GET last

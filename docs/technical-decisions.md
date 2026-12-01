@@ -207,3 +207,33 @@ Full description: [concurrency.md](concurrency.md).
 | Table reads | Positional reads on Unix instead of a per-table mutex; other platforms keep the mutex. |
 | Group commit | Not implemented. |
 | Compatibility | No format change. A manifest may now list several WAL segments, which earlier builds since Phase 3 already replay. API: new `Options` fields, `Error::ShuttingDown`. |
+
+## Phase 7 outcomes (implemented: command-line interface)
+
+Reference: [cli.md](cli.md).
+
+| Item | Decision and trade-off |
+|---|---|
+| Placement | A binary target in `src/bin/stratakv/`, using only the public API. Parsing, argument handling and command execution are separate files with unit tests. |
+| No new dependencies | Argument parsing and the line reader are hand-written. No line editing or history (would need a crate such as `rustyline`). |
+| Ctrl+C | Not intercepted: it would need a signal-handling dependency, and abrupt termination is already safe under crash recovery. `EXIT` and end of input close cleanly. |
+| Scripts fail fast | A script stops at the first failure unless `--keep-going`, so later commands never run on a wrong assumption. |
+| Syntax | Bare words literal; quoted strings with escapes. Extra arguments are an error rather than joined, so a forgotten quote cannot store the wrong value. |
+| Output safety | Values are printed quoted with control and direction-changing characters escaped. |
+| `COMPACT` | Merges all tables, which is what a person typing it expects; `COMPACT STEP` uses the policy. |
+| Engine fix found here | Recovery deleted every `*.tmp` file in the directory, including unrelated ones. It now removes only its own three name patterns. |
+
+## Phase 8 outcomes (performance, stress testing and hardening)
+
+Measurements: [benchmarks.md](benchmarks.md). Limitations: [limitations.md](limitations.md).
+
+| Item | Decision and trade-off |
+|---|---|
+| Benchmark framework | Criterion for component benchmarks (added as a dev-dependency, default features off); purpose-built programs for workloads and latency percentiles, which Criterion does not report. |
+| Optimization 1 | Allocation-free block scan for lookups, keeping full block validation. 2.2–3.4× faster table lookups. |
+| Optimization 2 | `MemTable::for_each` (with a default implementation) so flush does not copy the MemTable. |
+| Not optimized | Group commit, block cache, writer contention: larger changes to correctness-critical code. |
+| Fuzzing | cargo-fuzz in `fuzz/`, seven targets, half the inputs with checksums re-applied. Found an overflow in `BloomFilter::insert` on a decoded filter. |
+| Defect: absurd file numbers | A file or manifest number near 2⁶⁴ was accepted and would overflow later. Numbers of 2⁶³ or more are now corruption. |
+| Hardening | `#![forbid(unsafe_code)]` in the library and CLI; `#[non_exhaustive]` on `Error`, `RecoveryInfo`, `ReadMetrics`, `StorageMetrics`, `CompactionReport` (breaking for exhaustive matches or literals). |
+| Dependencies | Runtime: `crc32c` only. Development: `criterion`, `proptest`, `tempfile`. Fuzzing (separate crate): `libfuzzer-sys`. No vulnerability audit was run. |

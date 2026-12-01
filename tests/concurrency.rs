@@ -30,8 +30,7 @@ fn stress() -> u64 {
 fn watchdog(name: &str, test: impl FnOnce()) {
     let (done, finished) = mpsc::channel::<()>();
     let name = name.to_string();
-    let limit =
-        Duration::from_secs(setting("STRATA_WATCHDOG_SECONDS").unwrap_or(120 * stress()));
+    let limit = Duration::from_secs(setting("STRATA_WATCHDOG_SECONDS").unwrap_or(120 * stress()));
     let guard = thread::spawn(move || {
         if finished.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
             eprintln!("{name}: no progress within {limit:?}; possible deadlock");

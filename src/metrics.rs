@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `filter_checks == filter_positives + filter_negatives`, and
 /// `table_lookups == range_rejections + filter_negatives + index_lookups`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReadMetrics {
     /// Calls to `StrataKV::get`.
     pub gets: u64,
@@ -83,6 +84,7 @@ impl ReadMetrics {
 /// Not included either: the rewrite of the WAL and manifest during `open`, and
 /// data written by operations that failed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StorageMetrics {
     /// Key and value bytes of accepted writes.
     pub user_bytes: u64,

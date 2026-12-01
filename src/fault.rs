@@ -102,6 +102,14 @@ mod sim {
         /// The operation fails once; the process keeps running. A failed fsync
         /// also loses the unsynced data for good, as Linux may do.
         Error,
+        /// From this operation on there is no space left: creating, writing,
+        /// syncing and renaming fail until [`revive`]. Removing still works.
+        /// The first failing write leaves part of its data behind.
+        DiskFull,
+    }
+
+    fn needs_space(op: Op) -> bool {
+        !matches!(op, Op::Remove | Op::Point)
     }
 
     /// How much unsynced appended data survives a power loss.
@@ -292,6 +300,16 @@ mod sim {
             }
             let index = sim.events.len();
             sim.events.push((op, target.to_string()));
+            if let Some((at, Fault::DiskFull)) = sim.armed {
+                return match index {
+                    _ if index < at || !needs_space(op) => Ok(None),
+                    _ if index == at && op == Op::Write => Ok(Some(len / 2)),
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "injected: no space left",
+                    )),
+                };
+            }
             match sim.armed {
                 Some((at, fault)) if at == index => match fault {
                     Fault::Error => Err(injected_error()),
@@ -299,6 +317,8 @@ mod sim {
                         sim.dead = true;
                         Ok(Some(len * quarters / 4))
                     }
+                    // Handled above.
+                    Fault::DiskFull => Ok(None),
                     Fault::Crash | Fault::TornWrite(_) => {
                         sim.dead = true;
                         Err(injected_error())

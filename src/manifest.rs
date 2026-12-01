@@ -61,6 +61,9 @@ const MAGIC: &[u8; 4] = b"STKM";
 /// Database format version written by this build.
 pub const FORMAT_VERSION: u32 = 2;
 const FILE_NAME: &str = "MANIFEST";
+/// Largest acceptable file number. Real databases stay far below it; the margin
+/// guarantees that allocating further numbers cannot overflow.
+pub(crate) const MAX_FILE_NUMBER: u64 = u64::MAX / 2;
 
 /// A table listed in the manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +228,9 @@ fn parse(bytes: &[u8]) -> std::result::Result<Manifest, String> {
         return Err(format!("unsupported database format version {version}"));
     }
     let next_file_number = reader.u64()?;
+    if next_file_number > MAX_FILE_NUMBER {
+        return Err("file counter is out of range".into());
+    }
     let last_sequence = reader.u64()?;
 
     let mut wal_segments: Vec<u64> = Vec::new();

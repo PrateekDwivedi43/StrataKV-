@@ -18,7 +18,7 @@ A process crash and a power loss are different failures. After a process crash t
 
 **Flush.** Rotation, under the writer lock: sync the segment being closed (under `Never`), create segment `M` (fsync, directory fsync), publish a manifest listing it, freeze the MemTable. Then, without that lock: (1) build `N.sst.tmp`, fsync, rename, directory fsync; (2) publish a manifest listing table `N` and no longer the covered segments (temporary file, fsync, rename, directory fsync): **commit point**; (3) switch readers to the table; (4) delete the covered segments. Several segments can be live at once; recovery replays them in order. See [concurrency.md](concurrency.md).
 
-**Recovery.** Stage 1 reads and validates everything and changes nothing: manifest, every listed table, every listed WAL segment, sequence continuity. Stage 2: delete `*.tmp`; rewrite each live segment's valid prefix into a fresh file; republish the manifest; only then delete unlisted tables and obsolete segments.
+**Recovery.** Stage 1 reads and validates everything and changes nothing: manifest, every listed table, every listed WAL segment, sequence continuity. Stage 2: delete the engine's own temporary files (`MANIFEST.tmp`, `NNNNNN.sst.tmp`, `NNNNNN.wal.tmp`; never other files); rewrite each live segment's valid prefix into a fresh file; republish the manifest; only then delete unlisted tables and obsolete segments.
 
 Why stage 2 rewrites the log: after a failed fsync, Linux may discard the dirty pages while reads still return them. A later fsync of the same file then succeeds without persisting them, and writes acknowledged afterwards would sit behind a hole in the log. Writing the bytes into a new file and fsyncing that removes the doubt.
 
@@ -39,6 +39,9 @@ Test files: `recovery_tests` = `src/recovery_tests.rs` (fault injection), `recov
 | I7 | Invalid or damaged data is reported, not returned (see limits L2, L3) | `record`: `every_byte_flip_is_detected`; `sstable`: `flipping_any_single_byte_is_detected`, `every_truncation_is_rejected`; `manifest`: `any_flipped_byte_or_truncation_is_rejected`; `db`: `corruption_in_the_middle_of_the_wal_fails_open_and_leaves_file_untouched`; `recovery`: `missing_active_wal_segment_*`, `unlisted_wal_holding_data_*`; `properties`: `a_damaged_byte_never_produces_wrong_data` |
 | I8 | A partially published table is never treated as valid | `recovery`: `a_partially_published_table_is_never_read`; `sstable`: `table_is_only_visible_after_finish_and_unfinished_builds_vanish`; `tables`: `files_from_an_interrupted_flush_are_cleaned_up_on_open` |
 | I9 | Recovery is repeatable, survives being interrupted, and a failed validation changes no data file | `recovery`: `repeated_recovery_changes_neither_contents_nor_bytes`, `a_failed_open_changes_nothing_on_disk`; every injection run recovers twice; `*_during_recovery*` |
+| I13 | Absurd file numbers (crafted or foreign files) are corruption, not overflow | `stress`: `absurd_file_numbers_are_corruption_not_a_crash` |
+| I14 | Any single damaged byte or truncation of any file is refused or read correctly | `stress`: `every_single_byte_of_every_file_can_be_damaged_safely`, `every_truncation_of_every_file_is_safe` |
+| I12 | Opening never deletes a file the engine did not create | `foreign_files`: `unrelated_files_survive_opening_and_reopening`, `the_engines_own_leftover_temporary_files_are_still_removed` |
 | I10 | After an ambiguous failure no further write succeeds on that handle | `wal`: `failed_sync_poisons_the_writer`; the `one_failed_operation_*` runs assert it at every operation |
 | I11 | Recovered state is durable before new writes are acknowledged on top of it | `data_whose_fsync_failed_is_made_durable_before_new_writes_build_on_it`, `every_newly_created_directory_level_is_made_durable`; every injection run writes after recovery and then cuts power |
 
@@ -47,6 +50,12 @@ Test files: `recovery_tests` = `src/recovery_tests.rs` (fault injection), `recov
 Every disk mutation goes through `src/fsutil.rs`, which calls hooks in `src/fault.rs`. In normal builds the hooks are empty. In unit tests on Unix a thread-local simulator can, at the *n*-th operation: crash, tear a write (keep 0, 1/4, 1/2 or 3/4 of it), or fail that one operation. A 17-step workload with automatic and explicit flushes and two reopens is run once per operation index, and the result is compared with a `BTreeMap` reference model. Named crash points cover the gaps between disk operations: `wal:appended`, `sst:finalized`, `manifest:published`, `wal:before-retire`, and for compaction `compaction:output-finalized`, `compaction:published`, `compaction:before-retire`. A second, 28-step workload exercises compaction the same way, and is also run with background threads that share the simulator: those runs interleave differently each time, so they check the contract over many interleavings but are not reproducible operation for operation.
 
 Power loss is modelled by rewinding the directory to its durable state: file contents up to the last successful fsync, directory entries as of the last directory fsync.
+
+## Running out of space
+
+A full disk fails the write, flush or compaction in progress; nothing acknowledged is lost, a failed log write poisons the handle, and reopening after space is freed recovers. Tested two ways: a simulation that starts failing at every disk operation in turn (`recovery_tests`: `disk_full_*`), and a real test on 2, 3 and 8 MiB filesystems (`scripts/disk-full.sh`, Linux with unprivileged user namespaces).
+
+Opening needs free space, because it rewrites the live log: a database on a completely full disk cannot be opened until space is freed.
 
 ## Filesystem assumptions
 

@@ -6,6 +6,8 @@
 //! [`StrataKV`] ties these together with crash recovery, and may be shared by
 //! many threads, optionally flushing and compacting in the background.
 
+#![forbid(unsafe_code)]
+
 pub mod compaction;
 pub mod db;
 pub mod error;

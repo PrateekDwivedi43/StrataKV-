@@ -139,7 +139,8 @@ impl BloomFilter {
         for bit in self.positions(hash) {
             self.bits[(bit / 8) as usize] |= 1 << (bit % 8);
         }
-        self.key_count += 1;
+        // A decoded filter may already claim any count.
+        self.key_count = self.key_count.saturating_add(1);
     }
 
     /// Bit positions probed for `hash`. Borrows nothing from `self`.
@@ -330,6 +331,23 @@ mod tests {
         assert!(tenth.num_bits() > one_percent.num_bits());
         assert_eq!(tenth.num_hashes(), 10);
         assert_eq!(BloomFilter::new(1, 0.5).unwrap().num_bits(), 64);
+    }
+
+    /// Found by fuzzing.
+    #[test]
+    fn inserting_into_a_filter_that_claims_the_maximum_key_count_does_not_overflow() {
+        let mut filter = BloomFilter::new(4, 0.01).unwrap();
+        filter.insert(b"a");
+        let mut bytes = filter.encode();
+        bytes[16..24].fill(0xFF);
+        let end = bytes.len() - 4;
+        let crc = crc32c::crc32c(&bytes[..end]);
+        bytes[end..].copy_from_slice(&crc.to_le_bytes());
+
+        let mut decoded = BloomFilter::decode(&bytes).unwrap();
+        decoded.insert(b"b");
+        assert_eq!(decoded.key_count(), u64::MAX);
+        assert!(decoded.may_contain(b"a") && decoded.may_contain(b"b"));
     }
 
     #[test]

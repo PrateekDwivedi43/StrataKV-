@@ -12,6 +12,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Everything that can go wrong in StrataKV.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// An operating-system I/O call failed.
     Io {

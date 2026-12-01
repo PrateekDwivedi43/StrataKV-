@@ -111,7 +111,7 @@ With `Arc<StrataKV>`, whichever thread drops the last reference performs the shu
 
 - The standard library's locks promise no fairness. A thread can in principle be starved.
 - Compaction has no backpressure: with background work, writers can create tables faster than they are merged.
-- Writers share one lock, so write throughput is not expected to scale with threads. Throughput and latency under concurrency have not been measured.
+- Writers share one lock. Write throughput does not scale: it fell from 523k to 202k puts/s going from 1 to 4 threads, with p99 rising from 7.6 to 315 µs (no syncs; see [benchmarks.md](benchmarks.md)). Reads scaled 2.7× on 4 logical CPUs.
 - Rotation performs several fsyncs while holding the writer lock.
 - On non-Unix platforms, reads of the same table are serialized.
 - Read counters are shared atomics, so heavily concurrent reads contend on them.
@@ -123,7 +123,7 @@ With `Arc<StrataKV>`, whichever thread drops the last reference performs the shu
 | Visibility rules 1–3 | `concurrency`: `reads_are_never_stale_or_early_while_writes_flush_and_compact`, `visibility_holds_with_competing_flush_and_compaction_calls` |
 | Unique, gapless, ordered sequences | `concurrency`: `concurrent_writers_get_unique_gapless_sequences_and_keep_their_own_order` |
 | Mixed operations | `concurrency`: `random_operations_from_many_threads_match_their_models`, `many_readers_see_stable_data_in_every_layer` |
-| Which locks an operation needs | `db`: `reads_need_neither_the_writer_nor_the_disk_side_locks`, `writes_continue_while_a_flush_is_in_progress`, `writes_and_flushes_continue_while_a_compaction_is_in_progress`, `a_full_flush_queue_makes_the_writer_wait` |
+| Which locks an operation needs | `db`: `reads_need_neither_the_writer_nor_the_disk_side_locks`, `writes_continue_while_a_flush_is_in_progress`, `writes_and_flushes_continue_while_a_compaction_is_in_progress`, `a_compaction_needs_neither_the_writer_nor_the_flush_lock`, `a_full_flush_queue_makes_the_writer_wait` |
 | Files in use during compaction | `db`: `a_compacted_table_lives_until_its_last_reader_lets_go` |
 | Shutdown | `concurrency`: `closing_with_background_work_outstanding_loses_nothing`, `the_last_owner_may_drop_the_database_from_any_thread`, `only_one_of_many_concurrent_opens_succeeds` |
 | Failures | `concurrency`: `failing_background_flushes_are_reported_bounded_and_recoverable`, `a_corrupt_table_found_in_the_background_is_reported_and_stays_reported`, `readers_are_not_disturbed_by_writes_to_a_poisoned_database` |

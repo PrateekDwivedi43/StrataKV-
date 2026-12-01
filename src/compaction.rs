@@ -110,6 +110,7 @@ impl CompactionOptions {
 
 /// What one compaction did. Byte counts are file sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompactionReport {
     pub input_tables: usize,
     /// `0` when every entry was discarded, otherwise `1`.

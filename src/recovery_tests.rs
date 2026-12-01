@@ -241,15 +241,11 @@ fn run(dir: &Path, scenario: Scenario, policy: SyncPolicy, keep_going: bool) -> 
                         }
                     }
                 }
-                // Whatever just happened, the live handle must not serve a value
-                // that was never written.
+                // The live handle serves acknowledged writes only: a write that
+                // failed must not be visible, even if it reached the log.
                 let live = db.get(&key(k)).unwrap();
                 let acknowledged = run.states[run.states.len() - 1].get(&key(k));
-                let in_flight = run.in_flight.as_ref().map(|m| m.get(&key(k)));
-                assert!(
-                    live.as_ref() == acknowledged || in_flight == Some(live.as_ref()),
-                    "live read returned unexpected data"
-                );
+                assert_eq!(live.as_ref(), acknowledged, "a failed write became visible");
             }
             Step::Flush => match db.flush() {
                 Ok(()) => run.synced_floor = run.states.len() - 1,
@@ -271,10 +267,10 @@ fn run(dir: &Path, scenario: Scenario, policy: SyncPolicy, keep_going: bool) -> 
                 }
                 // Compaction, successful or not, never changes what is read.
                 let live = read_all(&db);
-                assert!(
-                    live == run.states[run.states.len() - 1]
-                        || run.in_flight.as_ref() == Some(&live),
-                    "compaction changed the visible data: {live:?}"
+                assert_eq!(
+                    live,
+                    run.states[run.states.len() - 1],
+                    "compaction changed the visible data"
                 );
             }
             Step::Reopen => {
@@ -419,7 +415,8 @@ fn exhaust_scenario(scenario: Scenario, policy: SyncPolicy, fault: Fault, after:
         let (_tmp, dir) = database_dir();
         let _sim = fault::install(&dir);
         fault::arm(index, fault);
-        let result = run(&dir, scenario, policy, fault == Fault::Error);
+        let keep_going = matches!(fault, Fault::Error | Fault::DiskFull);
+        let result = run(&dir, scenario, policy, keep_going);
         let tripped = fault::events().get(index).cloned();
         restart(after);
         let context =
@@ -900,4 +897,54 @@ fn power_loss_with_several_segments_waiting_to_be_flushed() {
             assert_eq!(db.get(&key(k)).unwrap(), Some(vec![k]), "{policy:?}");
         }
     }
+}
+
+// ------------------------------------------------------------------ disk full
+
+#[test]
+fn disk_full_from_every_operation_then_space_is_freed() {
+    for scenario in [Scenario::Basic, Scenario::Compaction] {
+        exhaust_scenario(
+            scenario,
+            SyncPolicy::Always,
+            Fault::DiskFull,
+            After::ProcessRestart,
+        );
+        exhaust_scenario(
+            scenario,
+            SyncPolicy::Always,
+            Fault::DiskFull,
+            After::PowerLoss(Unsynced::Lost),
+        );
+    }
+}
+
+#[test]
+fn disk_full_with_background_work() {
+    exhaust_scenario(
+        Scenario::Background,
+        SyncPolicy::Always,
+        Fault::DiskFull,
+        After::PowerLoss(Unsynced::HalfKept),
+    );
+}
+
+#[test]
+fn the_disk_full_simulation_really_rejects_writes_until_revived() {
+    let (_tmp, dir) = database_dir();
+    let _sim = fault::install(&dir);
+    let db = StrataKV::open(&dir, Options::default()).unwrap();
+    fault::arm(0, Fault::DiskFull);
+    let err = db.put(b"k", b"v").unwrap_err();
+    assert!(matches!(err, Error::Io { .. }), "{err}");
+    assert!(matches!(db.put(b"k", b"v"), Err(Error::WalPoisoned)));
+    assert!(db.flush().is_err());
+    drop(db);
+    assert!(
+        StrataKV::open(&dir, Options::default()).is_err(),
+        "still full"
+    );
+    fault::revive();
+    let db = StrataKV::open(&dir, Options::default()).unwrap();
+    db.put(b"k", b"v").unwrap();
 }

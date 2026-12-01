@@ -108,7 +108,7 @@
 //! record, or zero-filled tail, of the **last** segment is a torn write. Any
 //! other defect aborts with [`Error::Corruption`].
 //!
-//! **Commit.** Remove `*.tmp` files. Rewrite each live segment's valid prefix
+//! **Commit.** Remove the engine's own leftover temporary files. Rewrite each live segment's valid prefix
 //! into a fresh file (write, fsync, rename, directory fsync): bytes that are only
 //! in the page cache, for instance after a failed fsync, become durable before
 //! new writes are acknowledged on top of them, and the torn tail is dropped.
@@ -129,7 +129,7 @@ use crate::compaction::{self, CompactionOptions, CompactionReport, MergeStats};
 use crate::error::{Error, Result};
 use crate::fault;
 use crate::fsutil::{self, list_numbered_files, parent_dir};
-use crate::manifest::{Manifest, TableRecord};
+use crate::manifest::{Manifest, TableRecord, MAX_FILE_NUMBER};
 use crate::memtable::{BTreeMemTable, Lookup, MemTable, MemTableEntry};
 use crate::metrics::{ReadCounters, ReadMetrics, StorageMetrics};
 use crate::options::{Options, SyncPolicy};
@@ -143,6 +143,7 @@ const LOCK_FILE: &str = "LOCK";
 
 /// What recovery found when the database was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecoveryInfo {
     /// Active WAL segments replayed.
     pub wal_files: usize,
@@ -156,7 +157,7 @@ pub struct RecoveryInfo {
     pub tables_loaded: usize,
     /// Unlisted WAL segments (already flushed, or empty) that were deleted.
     pub obsolete_wal_files_removed: usize,
-    /// Unreferenced table files and `*.tmp` files deleted.
+    /// Unreferenced table files and leftover temporary files deleted.
     pub orphan_files_removed: usize,
 }
 
@@ -866,9 +867,10 @@ impl Inner {
         // No lock readers or writers need is held while the table is written.
         let built = (|| -> Result<SsTable> {
             let mut builder = SsTableBuilder::create_with(&table_path, self.table_options)?;
-            for entry in frozen.table.snapshot() {
-                builder.add(&entry.key, entry.sequence, &entry.entry)?;
-            }
+            // Streamed from the MemTable, which stays readable meanwhile.
+            frozen
+                .table
+                .for_each(&mut |key, sequence, entry| builder.add(key, sequence, entry))?;
             builder.finish()?;
             fsutil::crash_point("sst:finalized")?;
             SsTable::open_with_counters(&table_path, Arc::clone(&self.counters))
@@ -1297,7 +1299,14 @@ fn inspect(dir: &Path, counters: &Arc<ReadCounters>) -> Result<Recovered> {
 
     // Never reuse a number that is already on disk.
     let highest_on_disk = wal_files.iter().chain(&sst_files).map(|(n, _)| *n).max();
-    let after_disk = highest_on_disk.map_or(1, |n| n.saturating_add(1));
+    if let Some(number) = highest_on_disk.filter(|&n| n >= MAX_FILE_NUMBER) {
+        return Err(Error::corruption(
+            dir,
+            0,
+            format!("a file is numbered {number}, which is out of range"),
+        ));
+    }
+    let after_disk = highest_on_disk.map_or(1, |n| n + 1);
 
     let manifest = match Manifest::load(dir)? {
         Some(manifest) => manifest,
@@ -1644,6 +1653,17 @@ mod tests {
             db.put(b"d", b"1").unwrap();
         });
         assert_eq!(db.table_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_compaction_needs_neither_the_writer_nor_the_flush_lock() {
+        let (_dir, db) = with_two_tables(Options::default());
+        let _writer = db.inner.writer.lock().unwrap();
+        let _flush = db.inner.flush_lock.lock().unwrap();
+        completes("a compaction", || {
+            db.compact_all().unwrap().unwrap();
+        });
+        assert_eq!(db.table_count().unwrap(), 1);
     }
 
     #[test]
