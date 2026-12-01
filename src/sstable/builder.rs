@@ -5,8 +5,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use super::{
-    put_u16, put_u32, put_u64, TableProperties, FOOTER_MAGIC, FORMAT_VERSION, HEADER_LEN,
-    HEADER_MAGIC, KIND_DELETE, KIND_PUT, TARGET_BLOCK_SIZE,
+    hash_key, put_u16, put_u32, put_u64, BloomFilter, TableOptions, TableProperties, FOOTER_MAGIC,
+    FORMAT_V2, HEADER_LEN, HEADER_MAGIC, KIND_DELETE, KIND_PUT,
 };
 use crate::error::{Error, Result};
 use crate::fsutil::{self, parent_dir, sync_dir, tmp_path};
@@ -38,16 +38,26 @@ pub struct SsTableBuilder {
     max_sequence: u64,
     min_key: Vec<u8>,
     published: bool,
+    options: TableOptions,
+    /// Hash of every distinct key, kept until the key count is known and the
+    /// filter can be sized exactly. Empty when no filter is requested.
+    key_hashes: Vec<u64>,
 }
 
 impl SsTableBuilder {
+    /// Start building a table with default [`TableOptions`].
+    pub fn create(final_path: &Path) -> Result<Self> {
+        Self::create_with(final_path, TableOptions::default())
+    }
+
     /// Start building the table that will be published at `final_path`. Fails if
     /// the temporary file already exists.
-    pub fn create(final_path: &Path) -> Result<Self> {
+    pub fn create_with(final_path: &Path, options: TableOptions) -> Result<Self> {
+        options.validate().map_err(Error::InvalidArgument)?;
         let tmp = tmp_path(final_path);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        let file = fsutil::create_file(&tmp, &options)
+        let mut file_options = OpenOptions::new();
+        file_options.write(true).create_new(true);
+        let file = fsutil::create_file(&tmp, &file_options)
             .map_err(Error::io("creating SSTable temporary file"))?;
         let mut builder = Self {
             final_path: final_path.to_path_buf(),
@@ -64,11 +74,13 @@ impl SsTableBuilder {
             max_sequence: 0,
             min_key: Vec::new(),
             published: false,
+            options,
+            key_hashes: Vec::new(),
         };
 
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(HEADER_MAGIC);
-        put_u16(&mut header, FORMAT_VERSION);
+        put_u16(&mut header, FORMAT_V2);
         put_u16(&mut header, 0);
         let crc = crc32c::crc32c(&header);
         put_u32(&mut header, crc);
@@ -99,8 +111,12 @@ impl SsTableBuilder {
         }
 
         let new_key = self.last.as_ref().is_none_or(|(k, _)| k != key);
-        if new_key && self.block.len() >= TARGET_BLOCK_SIZE {
+        if new_key && self.block.len() >= self.options.block_bytes {
             self.finish_block()?;
+        }
+        // Once per distinct key, whatever the kind of its versions.
+        if new_key && self.options.bloom_false_positive_rate.is_some() {
+            self.key_hashes.push(hash_key(key));
         }
 
         if self.block_entries == 0 {
@@ -156,6 +172,21 @@ impl SsTableBuilder {
             .map(|(k, _)| k.clone())
             .unwrap_or_default();
 
+        // The key count is exact here, so the filter is sized for it.
+        let filter_offset = self.offset;
+        let mut filter_len = 0u32;
+        if let Some(rate) = self.options.bloom_false_positive_rate {
+            let mut filter = BloomFilter::new(self.key_hashes.len() as u64, rate)?;
+            for &hash in &self.key_hashes {
+                filter.insert_hash(hash);
+            }
+            let encoded = filter.encode();
+            filter_len = u32::try_from(encoded.len()).map_err(|_| {
+                Error::InvalidArgument("Bloom filter is too large for the table format".into())
+            })?;
+            self.write_raw(&encoded)?;
+        }
+
         let meta_offset = self.offset;
         let mut meta = Vec::new();
         put_u64(&mut meta, self.entry_count);
@@ -183,11 +214,13 @@ impl SsTableBuilder {
         self.write_raw(&index)?;
 
         let mut footer = Vec::new();
+        put_u64(&mut footer, filter_offset);
+        put_u32(&mut footer, filter_len);
         put_u64(&mut footer, meta_offset);
         put_u32(&mut footer, meta.len() as u32);
         put_u64(&mut footer, index_offset);
         put_u32(&mut footer, index.len() as u32);
-        put_u16(&mut footer, FORMAT_VERSION);
+        put_u16(&mut footer, FORMAT_V2);
         put_u16(&mut footer, 0);
         footer.extend_from_slice(FOOTER_MAGIC);
         let crc = crc32c::crc32c(&footer);

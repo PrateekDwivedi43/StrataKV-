@@ -3,9 +3,9 @@
 //! Every disk mutation in the crate goes through [`crate::fsutil`], which calls
 //! the hooks here. In non-test builds the hooks are empty and compile away.
 //!
-//! The simulator is **thread-local**: it only sees operations of the thread that
-//! installed it, so parallel tests do not interfere. (The engine performs all
-//! disk I/O on the calling thread.)
+//! A simulator belongs to the thread that installed it, so parallel tests do not
+//! interfere. Background threads started by the engine share their creator's
+//! simulator (see [`inherit`] and [`adopt`]).
 //!
 //! Two different failures are modelled and must not be confused:
 //!
@@ -57,6 +57,17 @@ mod stub {
         io::Error::other("injected fault")
     }
 
+    /// The simulator of the current thread, to hand to a new one.
+    #[inline]
+    pub(crate) fn inherit() -> Inherited {
+        Inherited
+    }
+    /// Use `inherited` on the current thread.
+    #[inline]
+    pub(crate) fn adopt(_inherited: Inherited) {}
+
+    pub(crate) struct Inherited;
+
     #[inline]
     pub(crate) fn created(_file: &File) {}
     #[inline]
@@ -78,6 +89,7 @@ mod sim {
     use std::io::{self, Read, Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
     /// What happens at the armed operation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +115,7 @@ mod sim {
     }
 
     #[derive(Default)]
-    struct Sim {
+    pub(crate) struct Sim {
         root: PathBuf,
         events: Vec<(Op, String)>,
         synced_dirs: Vec<PathBuf>,
@@ -122,7 +134,18 @@ mod sim {
     }
 
     thread_local! {
-        static SIM: RefCell<Option<Sim>> = const { RefCell::new(None) };
+        static SIM: RefCell<Inherited> = const { RefCell::new(None) };
+    }
+
+    /// A handle to a simulator that threads can share.
+    pub(crate) type Inherited = Option<Arc<Mutex<Sim>>>;
+
+    pub(crate) fn inherit() -> Inherited {
+        SIM.with(|s| s.borrow().clone())
+    }
+
+    pub(crate) fn adopt(inherited: Inherited) {
+        SIM.with(|s| *s.borrow_mut() = inherited);
     }
 
     /// Uninstalls the simulator when dropped.
@@ -135,7 +158,9 @@ mod sim {
     }
 
     fn with<T>(f: impl FnOnce(&mut Sim) -> T) -> Option<T> {
-        SIM.with(|s| s.borrow_mut().as_mut().map(f))
+        let sim = inherit()?;
+        let mut guard = sim.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(f(&mut guard))
     }
 
     fn listing(dir: &Path) -> HashMap<String, u64> {
@@ -172,7 +197,7 @@ mod sim {
             ..Sim::default()
         };
         snapshot_as_durable(&mut sim);
-        SIM.with(|s| *s.borrow_mut() = Some(sim));
+        adopt(Some(Arc::new(Mutex::new(sim))));
         Guard
     }
 

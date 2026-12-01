@@ -25,7 +25,7 @@
 //! # Format, version 2 (little-endian)
 //!
 //! This version number is the **database format version**. Version 2 implies WAL
-//! record format 2 and SSTable format 1.
+//! record format 2 and SSTable format 1 or 2.
 //!
 //! | Field | Size | Meaning |
 //! |---|---:|---|
@@ -36,7 +36,7 @@
 //! | wal_count | 4 | number of active WAL segments |
 //! | per segment: number | 8 | `NNNNNN.wal`, ascending = replay order |
 //! | table_count | 4 | number of tables |
-//! | per table: id | 8 | table number, ascending = oldest first |
+//! | per table: id | 8 | table number, unique; tables are listed oldest data first |
 //! | per table: level | 4 | always `0` (no compaction yet) |
 //! | per table: name_len, name | 2 + var | file name; must be `NNNNNN.sst` for the id |
 //! | per table: file_size | 8 | checked against the file on open |
@@ -89,7 +89,9 @@ pub struct Manifest {
     pub last_sequence: u64,
     /// Active WAL segments, ascending (replay order).
     pub wal_segments: Vec<u64>,
-    /// Ordered by file number ascending, i.e. oldest first.
+    /// Ordered oldest data first: sequence ranges are disjoint and increasing.
+    /// File numbers need not be: a compaction output has a new number but takes
+    /// the place of the older tables it replaced.
     pub tables: Vec<TableRecord>,
 }
 
@@ -266,15 +268,16 @@ fn parse(bytes: &[u8]) -> std::result::Result<Manifest, String> {
         {
             return Err("table record is inconsistent".into());
         }
-        if let Some(prev) = tables.last() {
-            if prev.number >= record.number {
-                return Err("tables are not in ascending file order".into());
-            }
-            // The read path stops at the first table that knows a key, which is
-            // only correct if newer tables hold strictly newer sequences.
-            if prev.max_sequence >= record.min_sequence {
-                return Err("table sequence ranges overlap".into());
-            }
+        if tables.iter().any(|t| t.number == record.number) {
+            return Err("a table is listed twice".into());
+        }
+        // The read path stops at the first table that knows a key, which is only
+        // correct if newer tables hold strictly newer sequences.
+        if tables
+            .last()
+            .is_some_and(|prev| prev.max_sequence >= record.min_sequence)
+        {
+            return Err("table sequence ranges overlap or are out of order".into());
         }
         if record.max_sequence > last_sequence {
             return Err("last_sequence is behind a listed table".into());
@@ -370,8 +373,11 @@ mod tests {
     #[test]
     fn inconsistent_contents_are_rejected_even_with_a_valid_checksum() {
         type Damage = fn(&mut Manifest);
-        let cases: [(&str, Damage); 9] = [
+        let cases: [(&str, Damage); 10] = [
             ("table order", |m| m.tables.reverse()),
+            ("duplicate table", |m| {
+                m.tables[1].number = m.tables[0].number
+            }),
             ("table beyond counter", |m| m.next_file_number = 5),
             ("sequence range", |m| m.tables[0].min_sequence = 99),
             ("overlap", |m| m.tables[1].min_sequence = 50),
@@ -386,6 +392,14 @@ mod tests {
             damage(&mut manifest);
             assert!(decode(&manifest).is_err(), "{name} was accepted");
         }
+    }
+
+    #[test]
+    fn table_numbers_need_not_follow_age() {
+        // As after compacting the older of two tables.
+        let mut manifest = sample();
+        manifest.tables[0].number = 7;
+        assert_eq!(decode(&manifest).unwrap(), manifest);
     }
 
     #[test]

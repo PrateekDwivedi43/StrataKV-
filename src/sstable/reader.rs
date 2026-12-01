@@ -1,16 +1,16 @@
 //! SSTable reader.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use super::{
-    TableProperties, ENTRY_FIXED_LEN, FOOTER_LEN, FOOTER_MAGIC, FORMAT_VERSION, HEADER_LEN,
-    HEADER_MAGIC, KIND_DELETE, KIND_PUT,
+    BloomFilter, TableMemory, TableProperties, ENTRY_FIXED_LEN, FOOTER_MAGIC, FOOTER_V1_LEN,
+    FOOTER_V2_LEN, FORMAT_V1, FORMAT_V2, HEADER_LEN, HEADER_MAGIC, KIND_DELETE, KIND_PUT,
 };
 use crate::error::{Error, Result};
 use crate::memtable::{Entry, Lookup, MemTableEntry};
+use crate::metrics::{ReadCounters, ReadMetrics};
 use crate::record::{MAX_KEY_LEN, MAX_VALUE_LEN};
 
 struct IndexEntry {
@@ -21,15 +21,19 @@ struct IndexEntry {
 
 /// An open, immutable SSTable.
 ///
-/// Opening validates the header, footer, meta block and index block and keeps the
-/// index (one key per data block) in memory. Data blocks are read on demand and
-/// their checksums are verified every time. The file handle sits behind a mutex,
-/// so concurrent lookups on the same table serialize their disk reads.
+/// Opening validates the header, footer, filter, meta block and index block and
+/// keeps the filter and the sparse index (one key per data block) in memory. Data
+/// blocks are read on demand and their checksums are verified every time. On
+/// Unix, concurrent lookups read the file in parallel (positional reads); other
+/// platforms serialize reads of one table.
 pub struct SsTable {
     path: PathBuf,
-    file: Mutex<File>,
+    file: TableFile,
     index: Vec<IndexEntry>,
     props: TableProperties,
+    filter: Option<BloomFilter>,
+    version: u16,
+    counters: Arc<ReadCounters>,
 }
 
 impl std::fmt::Debug for SsTable {
@@ -39,6 +43,44 @@ impl std::fmt::Debug for SsTable {
             .field("blocks", &self.index.len())
             .field("props", &self.props)
             .finish()
+    }
+}
+
+/// A file read at explicit offsets by any number of threads.
+#[cfg(unix)]
+struct TableFile(File);
+
+#[cfg(unix)]
+impl TableFile {
+    fn new(file: File) -> Self {
+        Self(file)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(&self.0, buf, offset)
+    }
+}
+
+/// Without positional reads, one cursor shared behind a lock.
+#[cfg(not(unix))]
+struct TableFile(std::sync::Mutex<File>);
+
+#[cfg(not(unix))]
+impl TableFile {
+    fn new(file: File) -> Self {
+        Self(std::sync::Mutex::new(file))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        // A panic while holding the lock leaves nothing inconsistent: every read
+        // seeks first.
+        let mut file = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
     }
 }
 
@@ -86,19 +128,25 @@ impl<'a> Cursor<'a> {
 impl SsTable {
     /// Open and validate the table at `path`.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path).map_err(Error::io("opening SSTable"))?;
+        Self::open_with_counters(path, Arc::default())
+    }
+
+    /// Open a table whose lookups are counted in `counters`.
+    pub(crate) fn open_with_counters(path: &Path, counters: Arc<ReadCounters>) -> Result<Self> {
+        let file = File::open(path).map_err(Error::io("opening SSTable"))?;
         let file_len = file
             .metadata()
             .map_err(Error::io("reading SSTable length"))?
             .len();
+        let file = TableFile::new(file);
         let corrupt = |offset: u64, detail: &str| Error::corruption(path, offset, detail);
 
-        if file_len < (HEADER_LEN + FOOTER_LEN) as u64 {
+        if file_len < (HEADER_LEN + FOOTER_V1_LEN) as u64 {
             return Err(corrupt(0, "file is too short to be an SSTable"));
         }
 
         // Header.
-        let header = read_exact_at(&mut file, path, 0, HEADER_LEN)?;
+        let header = read_exact_at(&file, path, 0, HEADER_LEN)?;
         if &header[..4] != HEADER_MAGIC {
             return Err(corrupt(0, "bad header magic"));
         }
@@ -106,48 +154,59 @@ impl SsTable {
             return Err(corrupt(0, "header checksum mismatch"));
         }
         let version = u16::from_le_bytes([header[4], header[5]]);
-        if version != FORMAT_VERSION {
-            return Err(corrupt(
-                4,
-                &format!("unsupported SSTable version {version}"),
-            ));
+        let footer_len = match version {
+            FORMAT_V1 => FOOTER_V1_LEN,
+            FORMAT_V2 => FOOTER_V2_LEN,
+            other => return Err(corrupt(4, &format!("unsupported SSTable version {other}"))),
+        };
+        if file_len < (HEADER_LEN + footer_len) as u64 {
+            return Err(corrupt(0, "file is too short to be an SSTable"));
         }
 
         // Footer.
-        let footer_start = file_len - FOOTER_LEN as u64;
-        let footer = read_exact_at(&mut file, path, footer_start, FOOTER_LEN)?;
-        if &footer[28..32] != FOOTER_MAGIC {
+        let footer_start = file_len - footer_len as u64;
+        let footer = read_exact_at(&file, path, footer_start, footer_len)?;
+        if &footer[footer_len - 8..footer_len - 4] != FOOTER_MAGIC {
             return Err(corrupt(footer_start, "bad footer magic"));
         }
-        if checksum_of(&footer[..FOOTER_LEN - 4]) != le_u32(&footer[FOOTER_LEN - 4..]) {
+        if checksum_of(&footer[..footer_len - 4]) != le_u32(&footer[footer_len - 4..]) {
             return Err(corrupt(footer_start, "footer checksum mismatch"));
         }
         let mut cur = Cursor::new(&footer);
-        let meta_offset = cur.u64().unwrap_or(0);
-        let meta_len = u64::from(cur.u32().unwrap_or(0));
-        let index_offset = cur.u64().unwrap_or(0);
-        let index_len = u64::from(cur.u32().unwrap_or(0));
-        let footer_version = cur.u16().unwrap_or(0);
-        if footer_version != FORMAT_VERSION {
+        let truncated = || corrupt(footer_start, "truncated footer");
+        let filter_region = if version == FORMAT_V2 {
+            let offset = cur.u64().ok_or_else(truncated)?;
+            let len = cur.u32().ok_or_else(truncated)?;
+            Some((offset, u64::from(len)))
+        } else {
+            None
+        };
+        let meta_offset = cur.u64().ok_or_else(truncated)?;
+        let meta_len = u64::from(cur.u32().ok_or_else(truncated)?);
+        let index_offset = cur.u64().ok_or_else(truncated)?;
+        let index_len = u64::from(cur.u32().ok_or_else(truncated)?);
+        if cur.u16().ok_or_else(truncated)? != version {
             return Err(corrupt(footer_start, "footer version mismatch"));
         }
-        let meta_end = meta_offset.checked_add(meta_len);
-        let index_end = index_offset.checked_add(index_len);
-        if meta_offset < HEADER_LEN as u64
-            || meta_end != Some(index_offset)
-            || index_end != Some(footer_start)
+        // Data blocks end where the filter starts, or where the meta block does.
+        let data_end = filter_region.map_or(meta_offset, |(offset, _)| offset);
+        if data_end < HEADER_LEN as u64
+            || filter_region
+                .is_some_and(|(offset, len)| offset.checked_add(len) != Some(meta_offset))
+            || meta_offset.checked_add(meta_len) != Some(index_offset)
+            || index_offset.checked_add(index_len) != Some(footer_start)
         {
             return Err(corrupt(footer_start, "footer regions are inconsistent"));
         }
 
         // Meta block.
-        let meta = read_exact_at(&mut file, path, meta_offset, meta_len as usize)?;
+        let meta = read_exact_at(&file, path, meta_offset, meta_len as usize)?;
         let props = parse_meta(&meta, file_len)
             .map_err(|detail| Error::corruption(path, meta_offset, detail))?;
 
         // Index block.
-        let raw_index = read_exact_at(&mut file, path, index_offset, index_len as usize)?;
-        let index = parse_index(&raw_index, meta_offset)
+        let raw_index = read_exact_at(&file, path, index_offset, index_len as usize)?;
+        let mut index = parse_index(&raw_index, data_end)
             .map_err(|detail| Error::corruption(path, index_offset, detail))?;
         if index.first().map(|e| e.first_key.as_slice()) != Some(props.min_key.as_slice()) {
             return Err(corrupt(
@@ -156,11 +215,34 @@ impl SsTable {
             ));
         }
 
+        index.shrink_to_fit();
+
+        // Filter block.
+        let filter = match filter_region {
+            Some((offset, len)) if len > 0 => {
+                let raw = read_exact_at(&file, path, offset, len as usize)?;
+                let filter = BloomFilter::decode(&raw)
+                    .map_err(|err| Error::corruption(path, offset, err.to_string()))?;
+                if filter.key_count() == 0 || filter.key_count() > props.entry_count {
+                    return Err(Error::corruption(
+                        path,
+                        offset,
+                        "filter key count does not fit the table",
+                    ));
+                }
+                Some(filter)
+            }
+            _ => None,
+        };
+
         Ok(Self {
             path: path.to_path_buf(),
-            file: Mutex::new(file),
+            file,
             index,
             props,
+            filter,
+            version,
+            counters,
         })
     }
 
@@ -179,14 +261,62 @@ impl SsTable {
         self.index.len()
     }
 
+    /// Format version of the file.
+    pub fn format_version(&self) -> u16 {
+        self.version
+    }
+
+    /// The table's Bloom filter, if it has one.
+    pub fn filter(&self) -> Option<&BloomFilter> {
+        self.filter.as_ref()
+    }
+
+    /// The sparse index: each block's first key, file offset and length.
+    pub fn index_entries(&self) -> impl Iterator<Item = (&[u8], u64, u32)> {
+        self.index
+            .iter()
+            .map(|e| (e.first_key.as_slice(), e.offset, e.len))
+    }
+
+    /// Memory held for the sparse index and the filter.
+    pub fn memory(&self) -> TableMemory {
+        let keys: usize = self.index.iter().map(|e| e.first_key.capacity()).sum();
+        TableMemory {
+            index_bytes: self.index.capacity() * std::mem::size_of::<IndexEntry>() + keys,
+            filter_bytes: self.filter.as_ref().map_or(0, BloomFilter::memory_bytes),
+        }
+    }
+
+    /// Counters of this table's counter set: its own when opened directly, the
+    /// whole database's when opened by a database.
+    pub fn metrics(&self) -> ReadMetrics {
+        self.counters.snapshot()
+    }
+
     /// Newest version of `key` with sequence `<= read_sequence`.
     ///
     /// `Lookup::Deleted` means the table holds a tombstone that shadows older
     /// tables; `Lookup::NotFound` means this table says nothing about the key.
+    ///
+    /// Checks, in order of cost: the table's key range, the Bloom filter, then
+    /// the sparse index and one data block.
     pub fn get(&self, key: &[u8], read_sequence: u64) -> Result<Lookup> {
+        let counters = &*self.counters;
+        counters.table_lookups.increment();
         if key < self.props.min_key.as_slice() || key > self.props.max_key.as_slice() {
+            counters.range_rejections.increment();
             return Ok(Lookup::NotFound);
         }
+        if let Some(filter) = &self.filter {
+            counters.filter_checks.increment();
+            if !filter.may_contain(key) {
+                counters.filter_negatives.increment();
+                return Ok(Lookup::NotFound);
+            }
+            counters.filter_positives.increment();
+        }
+
+        counters.index_lookups.increment();
         // Last block whose first key is <= key. All versions of a key share a
         // block, so no other block can hold it.
         let after = self
@@ -196,11 +326,17 @@ impl SsTable {
             return Ok(Lookup::NotFound);
         };
 
+        counters.block_reads.increment();
+        counters
+            .block_bytes_read
+            .add(u64::from(self.index[block].len));
+        let mut key_present = false;
         for entry in self.read_block(block)? {
             match entry.key.as_slice().cmp(key) {
                 std::cmp::Ordering::Less => continue,
                 std::cmp::Ordering::Greater => break,
                 std::cmp::Ordering::Equal => {
+                    key_present = true;
                     if entry.sequence <= read_sequence {
                         return Ok(match entry.entry {
                             Entry::Put(value) => Lookup::Found(value),
@@ -209,6 +345,9 @@ impl SsTable {
                     }
                 }
             }
+        }
+        if self.filter.is_some() && !key_present {
+            counters.filter_false_positives.increment();
         }
         Ok(Lookup::NotFound)
     }
@@ -226,10 +365,7 @@ impl SsTable {
 
     fn read_block(&self, block: usize) -> Result<Vec<MemTableEntry>> {
         let index = &self.index[block];
-        let raw = {
-            let mut file = self.file.lock().map_err(|_| Error::LockPoisoned)?;
-            read_exact_at(&mut file, &self.path, index.offset, index.len as usize)?
-        };
+        let raw = read_exact_at(&self.file, &self.path, index.offset, index.len as usize)?;
         self.decode_block(block, &raw)
     }
 
@@ -343,11 +479,9 @@ fn le_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-fn read_exact_at(file: &mut File, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(offset))
-        .map_err(Error::io("seeking in SSTable"))?;
+fn read_exact_at(file: &TableFile, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf).map_err(|err| {
+    file.read_at(offset, &mut buf).map_err(|err| {
         if err.kind() == std::io::ErrorKind::UnexpectedEof {
             Error::corruption(path, offset, "file ends before the expected region")
         } else {

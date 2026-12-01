@@ -45,6 +45,12 @@ pub enum Error {
     /// the automatic MemTable flush that followed it failed. The database stays
     /// consistent and will retry the flush on a later write or `flush()` call.
     FlushFailed(Box<Error>),
+    /// The write or flush that triggered an automatic compaction was committed,
+    /// but the compaction failed. No data is lost. After a corruption error,
+    /// automatic compaction stays off until the database is reopened.
+    CompactionFailed(Box<Error>),
+    /// Work was abandoned because the database is being closed.
+    ShuttingDown,
     /// The 64-bit sequence space is exhausted.
     SequenceExhausted,
     /// A thread panicked while holding an internal lock.
@@ -104,6 +110,11 @@ impl fmt::Display for Error {
                 f,
                 "write committed, but the automatic flush failed: {cause}"
             ),
+            Error::CompactionFailed(cause) => write!(
+                f,
+                "operation committed, but the automatic compaction failed: {cause}"
+            ),
+            Error::ShuttingDown => write!(f, "the database is shutting down"),
             Error::SequenceExhausted => write!(f, "sequence number space exhausted"),
             Error::LockPoisoned => write!(f, "internal lock poisoned by a panicking thread"),
         }
@@ -115,7 +126,7 @@ impl StdError for Error {
         match self {
             Error::Io { source, .. } => Some(source),
             Error::Serialization(err) => Some(err),
-            Error::FlushFailed(cause) => Some(cause.as_ref()),
+            Error::FlushFailed(cause) | Error::CompactionFailed(cause) => Some(cause.as_ref()),
             _ => None,
         }
     }

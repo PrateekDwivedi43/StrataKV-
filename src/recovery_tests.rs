@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fault::{self, Fault, Op, Unsynced};
 use crate::manifest::Manifest;
-use crate::{Error, Options, StrataKV, SyncPolicy};
+use crate::{CompactionOptions, Error, Options, StrataKV, SyncPolicy};
 
 /// The reference model.
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -25,6 +25,81 @@ enum Step {
     Delete(u8),
     Flush,
     Reopen,
+    Compact,
+    CompactAll,
+}
+
+/// Which workload to run, and with which engine configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    /// Writes, flushes and reopens; no compaction.
+    Basic,
+    /// Adds automatic and explicit compaction.
+    Compaction,
+    /// The compaction workload with background threads racing the writer.
+    Background,
+    /// The same, waiting for the background threads after every step.
+    BackgroundSettled,
+}
+
+fn compaction_workload() -> Vec<Step> {
+    use Step::{Compact, CompactAll, Delete, Flush, Put, Reopen};
+    vec![
+        Put(0),
+        Put(1),
+        Flush,
+        Put(0),
+        Delete(1),
+        Flush,
+        Put(2),
+        Put(3),
+        Flush, // third table: automatic compaction includes the oldest
+        Delete(0),
+        Put(4),
+        Flush,
+        Delete(2),
+        Flush,
+        Compact,
+        Reopen,
+        Delete(3),
+        Put(1),
+        Flush,
+        CompactAll,
+        Reopen,
+        Delete(4),
+        Put(2),
+        Flush,
+        Delete(1),
+        Flush,
+        CompactAll,
+        Put(0),
+    ]
+}
+
+impl Scenario {
+    fn steps(self) -> Vec<Step> {
+        match self {
+            Self::Basic => workload(),
+            Self::Compaction | Self::Background | Self::BackgroundSettled => compaction_workload(),
+        }
+    }
+
+    fn options(self, policy: SyncPolicy) -> Options {
+        Options {
+            auto_compaction: self != Self::Basic,
+            background_work: matches!(self, Self::Background | Self::BackgroundSettled),
+            // The smallest queue, so that backpressure is exercised too.
+            max_immutable_memtables: 1,
+            compaction: CompactionOptions {
+                min_tables: 3,
+                max_tables_per_compaction: 4,
+                size_ratio: 4.0,
+                small_table_bytes: 1024 * 1024,
+                max_tables: 4,
+            },
+            ..options(policy)
+        }
+    }
 }
 
 fn workload() -> Vec<Step> {
@@ -93,16 +168,16 @@ impl Run {
 
 /// Run the workload until the first failure, or, with `keep_going`, through
 /// failures as an application that retries would.
-fn run(dir: &Path, policy: SyncPolicy, keep_going: bool) -> Run {
+fn run(dir: &Path, scenario: Scenario, policy: SyncPolicy, keep_going: bool) -> Run {
     let mut run = Run {
         states: vec![Model::new()],
         in_flight: None,
         synced_floor: 0,
     };
     let open = || {
-        StrataKV::open(dir, options(policy)).or_else(|err| {
+        StrataKV::open(dir, scenario.options(policy)).or_else(|err| {
             if keep_going {
-                StrataKV::open(dir, options(policy))
+                StrataKV::open(dir, scenario.options(policy))
             } else {
                 Err(err)
             }
@@ -110,11 +185,14 @@ fn run(dir: &Path, policy: SyncPolicy, keep_going: bool) -> Run {
     };
     let Ok(mut db) = open() else { return run };
 
-    for (index, step) in workload().into_iter().enumerate() {
+    for (index, step) in scenario.steps().into_iter().enumerate() {
+        if scenario == Scenario::BackgroundSettled {
+            db.wait_for_background().unwrap();
+        }
         match step {
             Step::Put(k) | Step::Delete(k) => {
                 let mut next = run.states[run.states.len() - 1].clone();
-                let tables_before = db.table_count().unwrap();
+                let flushes_before = db.storage_metrics().unwrap().flushes;
                 let result = if matches!(step, Step::Put(_)) {
                     let value = format!("v{index:02}").into_bytes();
                     next.insert(key(k), value.clone());
@@ -130,13 +208,21 @@ fn run(dir: &Path, policy: SyncPolicy, keep_going: bool) -> Run {
                             "a write succeeded after an ambiguous failure"
                         );
                         run.states.push(next);
-                        if db.table_count().unwrap() > tables_before {
+                        if db.storage_metrics().unwrap().flushes > flushes_before {
                             run.synced_floor = run.states.len() - 1;
                         }
                     }
                     Err(Error::FlushFailed(_)) => {
                         // Contract: the write itself is committed.
                         run.states.push(next);
+                        if !keep_going {
+                            return run;
+                        }
+                    }
+                    Err(Error::CompactionFailed(_)) => {
+                        // Committed, and the flush before the compaction synced it.
+                        run.states.push(next);
+                        run.synced_floor = run.states.len() - 1;
                         if !keep_going {
                             return run;
                         }
@@ -167,9 +253,30 @@ fn run(dir: &Path, policy: SyncPolicy, keep_going: bool) -> Run {
             }
             Step::Flush => match db.flush() {
                 Ok(()) => run.synced_floor = run.states.len() - 1,
+                // The flush itself succeeded.
+                Err(Error::CompactionFailed(_)) if keep_going => {
+                    run.synced_floor = run.states.len() - 1;
+                }
                 Err(_) if keep_going => {}
                 Err(_) => return run,
             },
+            Step::Compact | Step::CompactAll => {
+                let result = if matches!(step, Step::Compact) {
+                    db.compact()
+                } else {
+                    db.compact_all()
+                };
+                if result.is_err() && !keep_going {
+                    return run;
+                }
+                // Compaction, successful or not, never changes what is read.
+                let live = read_all(&db);
+                assert!(
+                    live == run.states[run.states.len() - 1]
+                        || run.in_flight.as_ref() == Some(&live),
+                    "compaction changed the visible data: {live:?}"
+                );
+            }
             Step::Reopen => {
                 drop(db);
                 // After an ambiguous write the application cannot know the state
@@ -206,7 +313,8 @@ fn files_with_extension(dir: &Path, extension: &str) -> Vec<String> {
 /// No unpublished or retired file is left after a successful open.
 fn assert_directory_matches_manifest(dir: &Path) {
     let manifest = Manifest::load(dir).unwrap().expect("manifest exists");
-    let tables: Vec<String> = manifest.tables.iter().map(|t| t.file_name()).collect();
+    let mut tables: Vec<String> = manifest.tables.iter().map(|t| t.file_name()).collect();
+    tables.sort();
     let wals: Vec<String> = manifest
         .wal_segments
         .iter()
@@ -272,12 +380,13 @@ fn database_dir() -> (tempfile::TempDir, PathBuf) {
 }
 
 /// Disk operations performed by an undisturbed run.
-fn operations(policy: SyncPolicy) -> Vec<(Op, String)> {
+fn operations(scenario: Scenario, policy: SyncPolicy) -> Vec<(Op, String)> {
     let (_tmp, dir) = database_dir();
     let _sim = fault::install(&dir);
-    let result = run(&dir, policy, false);
+    let result = run(&dir, scenario, policy, false);
     assert!(result.in_flight.is_none());
-    let writes = workload()
+    let writes = scenario
+        .steps()
         .iter()
         .filter(|s| matches!(s, Step::Put(_) | Step::Delete(_)))
         .count();
@@ -300,23 +409,28 @@ fn restart(after: After) {
 
 /// Inject `fault` at every operation of the workload, one run per operation.
 fn exhaust(policy: SyncPolicy, fault: Fault, after: After) {
-    let total = operations(policy).len();
+    exhaust_scenario(Scenario::Basic, policy, fault, after);
+}
+
+fn exhaust_scenario(scenario: Scenario, policy: SyncPolicy, fault: Fault, after: After) {
+    let total = operations(scenario, policy).len();
     let lossy = policy == SyncPolicy::Never && matches!(after, After::PowerLoss(_));
     for index in 0..total {
         let (_tmp, dir) = database_dir();
         let _sim = fault::install(&dir);
         fault::arm(index, fault);
-        let result = run(&dir, policy, fault == Fault::Error);
+        let result = run(&dir, scenario, policy, fault == Fault::Error);
         let tripped = fault::events().get(index).cloned();
         restart(after);
-        let context = format!("{policy:?} {fault:?} {after:?} at op {index} {tripped:?}");
+        let context =
+            format!("{scenario:?} {policy:?} {fault:?} {after:?} at op {index} {tripped:?}");
         verify(&dir, policy, &result.allowed(lossy), &context);
     }
 }
 
 #[test]
 fn workload_reaches_every_required_fault_point() {
-    let events = operations(SyncPolicy::Always);
+    let events = operations(Scenario::Basic, SyncPolicy::Always);
     let has =
         |op: Op, matches: &dyn Fn(&str) -> bool| events.iter().any(|(o, t)| *o == op && matches(t));
     let is = |name: &'static str| move |t: &str| t == name;
@@ -435,18 +549,22 @@ fn one_failed_operation_then_power_loss() {
 
 /// Crash the workload, then crash again at every operation of the recovery.
 fn exhaust_recovery(first: After, second: After) {
+    exhaust_recovery_scenario(Scenario::Basic, first, second);
+}
+
+fn exhaust_recovery_scenario(scenario: Scenario, first: After, second: After) {
     let policy = SyncPolicy::Always;
-    let total = operations(policy).len();
+    let total = operations(scenario, policy).len();
     for index in 0..total {
         for recovery_index in 0.. {
             let (_tmp, dir) = database_dir();
             let _sim = fault::install(&dir);
             fault::arm(index, Fault::Crash);
-            let result = run(&dir, policy, false);
+            let result = run(&dir, scenario, policy, false);
             restart(first);
 
             fault::arm(recovery_index, Fault::Crash);
-            let finished = StrataKV::open(&dir, options(policy)).is_ok();
+            let finished = StrataKV::open(&dir, scenario.options(policy)).is_ok();
             restart(second);
             let context = format!(
                 "crash at op {index} ({first:?}), again at recovery op {recovery_index} ({second:?})"
@@ -542,4 +660,244 @@ fn power_loss_model_really_discards_unsynced_data() {
     fault::power_loss(Unsynced::Lost);
     let db = StrataKV::open(&dir, never).unwrap();
     assert_eq!(db.get(b"unsynced").unwrap(), None);
+}
+
+// ------------------------------------------------------------------ compaction
+
+#[test]
+fn compaction_workload_reaches_every_compaction_step() {
+    let events = operations(Scenario::Compaction, SyncPolicy::Always);
+    let count = |op: Op, matches: &dyn Fn(&str) -> bool| {
+        events
+            .iter()
+            .filter(|(o, t)| *o == op && matches(t))
+            .count()
+    };
+    let point = |name: &'static str| count(Op::Point, &|t| t == name);
+    assert!(point("compaction:output-finalized") >= 3);
+    assert!(point("compaction:published") >= 3);
+    assert!(point("compaction:before-retire") >= 3);
+    assert!(
+        count(Op::Remove, &|t| t.ends_with(".sst")) >= 6,
+        "inputs are retired"
+    );
+}
+
+fn compaction(fault: Fault, after: After) {
+    exhaust_scenario(Scenario::Compaction, SyncPolicy::Always, fault, after);
+}
+
+#[test]
+fn compaction_process_crash_at_every_operation() {
+    compaction(Fault::Crash, After::ProcessRestart);
+}
+
+#[test]
+fn compaction_power_loss_at_every_operation() {
+    compaction(Fault::Crash, After::PowerLoss(Unsynced::Lost));
+}
+
+#[test]
+fn compaction_power_loss_keeping_part_of_unsynced_data() {
+    compaction(Fault::Crash, After::PowerLoss(Unsynced::HalfKept));
+}
+
+#[test]
+fn compaction_manifest_rename_persisted_first() {
+    compaction(Fault::Crash, After::PowerLoss(Unsynced::ManifestRenameKept));
+}
+
+#[test]
+fn compaction_torn_writes() {
+    for quarters in 1..4 {
+        compaction(
+            Fault::TornWrite(quarters),
+            After::PowerLoss(Unsynced::HalfKept),
+        );
+    }
+    compaction(Fault::TornWrite(2), After::ProcessRestart);
+}
+
+#[test]
+fn compaction_one_failed_operation_then_process_restart() {
+    compaction(Fault::Error, After::ProcessRestart);
+}
+
+#[test]
+fn compaction_one_failed_operation_then_power_loss() {
+    compaction(Fault::Error, After::PowerLoss(Unsynced::Lost));
+}
+
+#[test]
+fn compaction_never_policy_power_loss_keeps_a_prefix() {
+    exhaust_scenario(
+        Scenario::Compaction,
+        SyncPolicy::Never,
+        Fault::Crash,
+        After::PowerLoss(Unsynced::Lost),
+    );
+}
+
+#[test]
+fn compaction_interrupted_then_recovery_interrupted() {
+    exhaust_recovery_scenario(
+        Scenario::Compaction,
+        After::ProcessRestart,
+        After::PowerLoss(Unsynced::Lost),
+    );
+}
+
+#[test]
+fn a_failure_after_the_output_is_finished_removes_it_at_once() {
+    // Fail each operation from the output's rename up to the commit point.
+    let setup = |dir: &Path| {
+        let db = StrataKV::open(dir, Options::default()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        db.flush().unwrap();
+        db.put(b"b", b"2").unwrap();
+        db.flush().unwrap();
+        db
+    };
+    let (_tmp, dir) = database_dir();
+    let _sim = fault::install(&dir);
+    let db = setup(&dir);
+    fault::revive();
+    db.compact_all().unwrap().unwrap();
+    let events = fault::events();
+    let renamed = events
+        .iter()
+        .position(|(op, t)| *op == Op::Rename && t.ends_with(".sst"))
+        .unwrap();
+    let publishing = events
+        .iter()
+        .position(|(_, t)| t == "MANIFEST.tmp")
+        .unwrap();
+    drop(db);
+    assert!(publishing > renamed + 1);
+
+    for index in renamed..publishing {
+        let (_tmp, dir) = database_dir();
+        let _sim = fault::install(&dir);
+        let db = setup(&dir);
+        fault::arm(index, Fault::Error);
+        assert!(db.compact_all().is_err(), "operation {index}");
+        assert_directory_matches_manifest(&dir);
+        assert_eq!(db.table_count().unwrap(), 2);
+        db.compact_all().unwrap().unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+}
+
+// ------------------------------------------------------------------ background
+
+#[test]
+fn background_workload_reaches_flush_and_compaction_on_other_threads() {
+    let events = operations(Scenario::BackgroundSettled, SyncPolicy::Always);
+    for name in [
+        "wal:rotated",
+        "manifest:published",
+        "wal:before-retire",
+        "compaction:published",
+    ] {
+        assert!(
+            events.iter().any(|(op, t)| *op == Op::Point && t == name),
+            "{name} was not reached"
+        );
+    }
+}
+
+/// Runs are not deterministic here: threads interleave differently each time.
+/// Whatever the interleaving, recovery must satisfy the contract.
+fn background(scenario: Scenario, fault: Fault, after: After) {
+    exhaust_scenario(scenario, SyncPolicy::Always, fault, after);
+}
+
+#[test]
+fn background_process_crash_at_every_operation() {
+    background(Scenario::Background, Fault::Crash, After::ProcessRestart);
+    background(
+        Scenario::BackgroundSettled,
+        Fault::Crash,
+        After::ProcessRestart,
+    );
+}
+
+#[test]
+fn background_power_loss_at_every_operation() {
+    for after in [
+        After::PowerLoss(Unsynced::Lost),
+        After::PowerLoss(Unsynced::HalfKept),
+        After::PowerLoss(Unsynced::ManifestRenameKept),
+    ] {
+        background(Scenario::Background, Fault::Crash, after);
+        background(Scenario::BackgroundSettled, Fault::Crash, after);
+    }
+}
+
+#[test]
+fn background_torn_writes_then_power_loss() {
+    background(
+        Scenario::Background,
+        Fault::TornWrite(2),
+        After::PowerLoss(Unsynced::HalfKept),
+    );
+}
+
+#[test]
+fn background_one_failed_operation() {
+    for scenario in [Scenario::Background, Scenario::BackgroundSettled] {
+        background(scenario, Fault::Error, After::ProcessRestart);
+        background(scenario, Fault::Error, After::PowerLoss(Unsynced::Lost));
+    }
+}
+
+#[test]
+fn background_never_policy_power_loss_keeps_a_prefix() {
+    exhaust_scenario(
+        Scenario::Compaction,
+        SyncPolicy::Never,
+        Fault::Crash,
+        After::PowerLoss(Unsynced::HalfKept),
+    );
+}
+
+/// Several immutable MemTables, each with its own WAL segment, then power loss.
+#[test]
+fn power_loss_with_several_segments_waiting_to_be_flushed() {
+    for policy in [SyncPolicy::Always, SyncPolicy::Never] {
+        let (_tmp, dir) = database_dir();
+        let _sim = fault::install(&dir);
+        let options = Options {
+            sync_policy: policy,
+            memtable_flush_bytes: 1,
+            max_immutable_memtables: 8,
+            background_work: true,
+            ..Options::default()
+        };
+        // Every flush fails: a directory occupies each possible table name.
+        fs::create_dir_all(&dir).unwrap();
+        for n in 1..40 {
+            fs::create_dir(dir.join(format!("{n:06}.sst.tmp"))).unwrap();
+        }
+        let db = StrataKV::open(&dir, options.clone()).unwrap();
+        for k in 0..KEYS {
+            db.put(&key(k), &[k]).unwrap();
+        }
+        db.wait_for_background().unwrap();
+        assert_eq!(db.immutable_count().unwrap(), usize::from(KEYS));
+        assert!(db.background_error().unwrap().is_some());
+        drop(db);
+        for n in 1..40 {
+            fs::remove_dir(dir.join(format!("{n:06}.sst.tmp"))).unwrap();
+        }
+        fault::power_loss(Unsynced::Lost);
+
+        // Each put filled a MemTable, and rotation syncs the segment it closes,
+        // so every write survives even under Never.
+        let db = StrataKV::open(&dir, Options::default()).unwrap();
+        assert_eq!(db.last_sequence().unwrap(), Some(u64::from(KEYS)));
+        for k in 0..KEYS {
+            assert_eq!(db.get(&key(k)).unwrap(), Some(vec![k]), "{policy:?}");
+        }
+    }
 }

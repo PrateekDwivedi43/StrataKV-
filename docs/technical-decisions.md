@@ -158,3 +158,52 @@ Full contract and test map: [recovery.md](recovery.md).
 | Fault injection | Thread-local simulator behind the filesystem helpers, active only in Unix unit tests; no feature flag and no public API. Alternative (a filesystem trait threaded through every type) is more invasive. |
 | Property tests | `proptest` added as a dev-dependency (shrinking, case generation). Crash testing stays exhaustive and deterministic rather than random. |
 | TD-12 (platform) | Unchanged: Linux is the reference platform; Windows durability is not provided or tested. |
+
+## Phase 4 outcomes (implemented: Bloom filters and read optimization)
+
+Measurements: [benchmarks.md](benchmarks.md).
+
+| Item | Decision and trade-off |
+|---|---|
+| Filter | One per table, over distinct user keys **including tombstoned ones** (otherwise a delete would be skipped and an older value would reappear). Default target 1 %. Alternatives: per-block filters (finer, more format complexity), blocked or ribbon filters (faster or smaller, more code). |
+| Hashing | In-tree FNV-1a 64 + SplitMix64 finalizer with double hashing; part of the file format and pinned by reference values. `std`'s hasher is not stable across releases; a hashing crate would add a dependency. Not resistant to adversarial keys. |
+| Sizing | Hashes are collected while building (8 bytes per key) so the filter is sized for the exact key count. `BloomFilter::new(expected_keys, rate)` remains usable with an estimate. |
+| SSTable v2 | Adds the filter block and a 48-byte footer. The reader keeps v1 support (tested against a table written by the previous build); the writer emits only v2, so older builds cannot read new tables. The manifest format is unchanged. |
+| Sparse index | The existing one-key-per-block index already met the requirement and was kept. New: configurable block size, inspection of its entries, and memory reporting. |
+| Metrics | Relaxed atomic counters shared per database. They count engine events only; physical I/O is not claimed. Cost: a few uncontended atomic increments per lookup, shared cache lines under concurrent reads (not measured). |
+| Benchmark harness | A dependency-free example binary instead of `criterion`: simpler and reproducible, but without statistical analysis. |
+| Defaults | 4 KiB blocks kept although 1 KiB was faster in memory; no disk measurement exists to justify a change. |
+| Not done | Block cache, early-exit block decoding, positional reads without the per-table mutex, compaction. |
+
+## Phase 5 outcomes (implemented: compaction)
+
+Design and measurements: [compaction.md](compaction.md).
+
+| Item | Decision and trade-off |
+|---|---|
+| TD-09 revised | **Size-tiered over age-adjacent tables**, not the leveled strategy proposed in Phase 0. It keeps the disjoint, age-ordered sequence ranges that reads depend on, so neither the read path nor the manifest layout changes. Leveled would give better read and space amplification at the cost of a new layout. |
+| One output per merge | Splitting by key would interleave sequence ranges. Tables therefore have no maximum size. |
+| Tombstones | Removed only when the run includes the oldest table. Range- or filter-based proofs would remove more but add risk. |
+| Scheduling | On the calling thread under the writer lock. Simple to reason about; writers stall. A background thread is future work. |
+| Default | Automatic compaction is **off**, so upgrading changes nothing on disk unasked. |
+| Output check | The new table is fully read back (entry count, filter membership) before inputs can be deleted. Costs one extra read of the output. |
+| Retirement | An input is deleted when its last in-memory reference drops, after the manifest is durable. |
+| Corrupt input | Abort, delete nothing, suspend automatic compaction until reopen. |
+| Manifest compatibility | Same format and version. The rule "file numbers ascend with age" was replaced by "sequence ranges ascend". A Phase 4 build rejects a manifest in which they differ, and reads one in which they happen to agree correctly. |
+| API additions | `Error::CompactionFailed`, new fields in `Options` (breaking exhaustive struct literals). |
+
+## Phase 6 outcomes (implemented: concurrent access)
+
+Full description: [concurrency.md](concurrency.md).
+
+| Item | Decision and trade-off |
+|---|---|
+| TD-10 refined | Standard-library locks and threads only; several narrow locks with a fixed order instead of one writer lock held through flush and compaction. No lock-free structures, no `unsafe`. |
+| Read view | `RwLock` around the active MemTable and an `Arc<Version>` of immutable MemTables and tables. Readers clone the `Arc`. Alternative: `arc-swap` or a concurrent skip list (extra dependencies; unnecessary so far). |
+| Rotation | Publishes a manifest listing the new segment before any write goes into it, keeping the rule that unlisted segments hold no data. Costs several fsyncs under the writer lock per MemTable. Alternative: let recovery accept unlisted newer segments (cheaper, weaker detection of lost files). |
+| Immutable MemTables | A bounded queue, default 2. A writer that finds it full flushes the oldest itself: no separate stall protocol that could deadlock or hide errors. |
+| Background work | Opt-in, so behaviour and error reporting are unchanged by default. Two threads, so a long compaction does not delay flushing. |
+| Background errors | Recorded and exposed; retried at the next request, never in a busy loop. |
+| Table reads | Positional reads on Unix instead of a per-table mutex; other platforms keep the mutex. |
+| Group commit | Not implemented. |
+| Compatibility | No format change. A manifest may now list several WAL segments, which earlier builds since Phase 3 already replay. API: new `Options` fields, `Error::ShuttingDown`. |

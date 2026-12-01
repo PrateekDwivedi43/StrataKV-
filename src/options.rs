@@ -1,6 +1,8 @@
 //! Database configuration.
 
+use crate::compaction::CompactionOptions;
 use crate::error::{Error, Result};
+use crate::sstable::TableOptions;
 
 /// When a write is forced to stable storage.
 ///
@@ -34,6 +36,28 @@ pub struct Options {
     /// non-zero. A single entry larger than the threshold is still accepted; it is
     /// simply flushed right after it is written.
     pub memtable_flush_bytes: usize,
+    /// Target false-positive probability of the Bloom filter written into new
+    /// SSTables; `None` writes no filter. Default: `Some(0.01)`. Must lie in
+    /// `1e-9..=0.5`. Tables already on disk keep whatever they were built with.
+    pub bloom_false_positive_rate: Option<f64>,
+    /// Target data block size of new SSTables, which sets how sparse their index
+    /// is. Default: 4096. Must lie in `64..=64 MiB`.
+    pub table_block_bytes: usize,
+    /// Flush and compact on two background threads instead of on the calling
+    /// thread. Failures are then reported by
+    /// [`StrataKV::background_error`](crate::StrataKV::background_error) rather
+    /// than by the write that triggered the work. Default: `false`.
+    pub background_work: bool,
+    /// Most immutable MemTables that may wait to be flushed. A writer that finds
+    /// this many flushes one itself first. Memory use is up to about this plus
+    /// two times `memtable_flush_bytes`. Default: 2. At least 1.
+    pub max_immutable_memtables: usize,
+    /// Compact automatically after each flush, until the
+    /// selection policy finds nothing more to do. Default: `false`; call
+    /// [`StrataKV::compact`](crate::StrataKV::compact) to compact explicitly.
+    pub auto_compaction: bool,
+    /// Table selection policy used by automatic and explicit compaction.
+    pub compaction: CompactionOptions,
 }
 
 impl Default for Options {
@@ -42,12 +66,34 @@ impl Default for Options {
             sync_policy: SyncPolicy::Always,
             create_if_missing: true,
             memtable_flush_bytes: 4 * 1024 * 1024,
+            bloom_false_positive_rate: TableOptions::default().bloom_false_positive_rate,
+            table_block_bytes: TableOptions::default().block_bytes,
+            background_work: false,
+            max_immutable_memtables: 2,
+            auto_compaction: false,
+            compaction: CompactionOptions::default(),
         }
     }
 }
 
 impl Options {
+    pub(crate) fn table_options(&self) -> TableOptions {
+        TableOptions {
+            block_bytes: self.table_block_bytes,
+            bloom_false_positive_rate: self.bloom_false_positive_rate,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
+        self.compaction.validate().map_err(Error::InvalidConfig)?;
+        if self.max_immutable_memtables == 0 {
+            return Err(Error::InvalidConfig(
+                "max_immutable_memtables must be at least 1".into(),
+            ));
+        }
+        self.table_options()
+            .validate()
+            .map_err(Error::InvalidConfig)?;
         if self.memtable_flush_bytes == 0 {
             return Err(Error::InvalidConfig(
                 "memtable_flush_bytes must be greater than zero".into(),

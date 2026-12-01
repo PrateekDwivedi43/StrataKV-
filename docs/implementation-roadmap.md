@@ -80,3 +80,15 @@ Phase 2 (SSTable writer/reader, manifest, synchronous flush, multi-table reads, 
 ## Status after Phase 3
 
 Crash recovery and storage correctness are implemented and described in [recovery.md](recovery.md). Fault injection, originally listed under the final hardening phase, was brought forward; decoder fuzzing and benchmarks remain. Compaction is next and must keep the rules at the end of recovery.md.
+
+## Status after Phase 4
+
+Bloom filters, read metrics and read benchmarks are implemented (SSTable format 2); see [benchmarks.md](benchmarks.md). Next: compaction and tombstone GC, following the rules at the end of [recovery.md](recovery.md).
+
+## Status after Phase 5
+
+Compaction and tombstone removal are implemented; see [compaction.md](compaction.md). Not yet done: background flush and compaction, snapshots, iterators, decoder fuzzing, block cache.
+
+## Status after Phase 6
+
+Concurrent reads and writes, immutable MemTables and optional background flush and compaction are implemented; see [concurrency.md](concurrency.md). Not yet done: snapshots, iterators, group commit, block cache, decoder fuzzing, performance measurements under concurrency.
