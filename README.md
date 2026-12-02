@@ -79,7 +79,7 @@ On a laptop under WSL, 100-byte values, single thread: unsynced writes in the hu
 
 ## Requirements and checks
 
-Rust stable (developed with 1.100.0) on Linux or WSL. Native Windows is untested.
+Rust 1.89 or newer (the declared minimum, checked with 1.89.0; developed with 1.100.0) on Linux or WSL. macOS and native Windows are untested by the author; CI builds them as an experiment.
 
 ```bash
 cargo fmt --check
@@ -108,9 +108,10 @@ ThreadSanitizer instructions are in [concurrency](docs/concurrency.md).
 | [Benchmarks](docs/benchmarks.md) | methodology, results, optimizations |
 | [Limitations](docs/limitations.md) | what it does not do or has not proven |
 | [Roadmap](docs/implementation-roadmap.md) | what would come next |
+| [Releasing](docs/releasing.md) | CI, GitHub Releases, crates.io, rustdoc on Pages |
 | [Decisions](docs/technical-decisions.md) | choices and trade-offs, phase by phase |
 | [Original design notes](docs/DESIGN-NOTES.md) | the starting brief |
 
 ## License
 
-`Cargo.toml` declares MIT. No license file is included yet.
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,111 @@
+name: Release
+
+# Runs when a version tag such as v0.1.0 is pushed. Builds the `stratakv`
+# program for several platforms and attaches the archives to a GitHub Release.
+# Publishing to crates.io is NOT done here; it stays a manual step.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify tag matches Cargo.toml and tests pass
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tag must equal the package version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+          if [ "refs/tags/v$version" != "$GITHUB_REF" ]; then
+            echo "tag $GITHUB_REF does not match package version v$version" >&2
+            exit 1
+          fi
+      - run: cargo test --all-targets --locked
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --bin stratakv --target ${{ matrix.target }}
+      - name: Smoke test the built program
+        shell: bash
+        run: |
+          bin=target/${{ matrix.target }}/release/stratakv
+          dir=$(mktemp -d)
+          "$bin" --version
+          out=$("$bin" --path "$dir" -c 'PUT a 1' -c 'GET a')
+          echo "$out"
+          echo "$out" | grep -q '"1"'
+      - name: Package
+        shell: bash
+        run: |
+          name=stratakv-${GITHUB_REF_NAME}-${{ matrix.target }}
+          mkdir "$name"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp target/${{ matrix.target }}/release/stratakv.exe "$name/"
+          else
+            cp target/${{ matrix.target }}/release/stratakv "$name/"
+          fi
+          cp LICENSE README.md "$name/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "$name.zip" "$name" >/dev/null
+            echo "ASSET=$name.zip" >>"$GITHUB_ENV"
+          else
+            tar czf "$name.tar.gz" "$name"
+            echo "ASSET=$name.tar.gz" >>"$GITHUB_ENV"
+          fi
+      - name: Checksum
+        shell: bash
+        run: |
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$ASSET" > "$ASSET.sha256"
+          else
+            shasum -a 256 "$ASSET" > "$ASSET.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
+
+  publish:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Educational project, not production ready. Read docs/limitations.md before relying on it. macOS and Windows builds are untested by the author beyond a smoke test in CI." \
+            --draft

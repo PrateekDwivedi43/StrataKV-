@@ -20,7 +20,7 @@ Earlier versions of this file held the Phase 0 plan and per-phase status notes; 
 
 The reasons are in [benchmarks.md](benchmarks.md) and [limitations.md](limitations.md).
 
-1. **Continuous integration** running format, lint and tests, scheduled fuzz and sanitizer jobs, a declared minimum Rust version and a license file.
+1. **Scheduled fuzz and sanitizer jobs and a dependency audit** in continuous integration. Basic CI, a license file and a minimum Rust version (1.89) exist.
 2. **Group commit.** The largest write-side gain available: durable throughput is bounded by one sync per write. It changes the commit path, so fault-injection and ordering tests must be extended first.
 3. **Block cache.** A table lookup is still dominated by reading and checksumming a block.
 4. **Atomic batches** (a batch record type), which group commit and transactions build on.

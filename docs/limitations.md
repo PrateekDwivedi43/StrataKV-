@@ -37,8 +37,8 @@ Range scans and iterators, snapshots, transactions and atomic batches, compressi
 
 ## API stability
 
-Version 0.1. Several modules (`record`, `wal`, `sstable`, `manifest`, `memtable`) are public for study, tests and tools and expose internals that are likely to change. `Error`, `RecoveryInfo`, `ReadMetrics`, `StorageMetrics` and `CompactionReport` are `#[non_exhaustive]`. `Options` is not, so adding an option breaks code that builds it without `..Options::default()`. The minimum Rust version is not declared (developed with 1.100.0).
+Version 0.1. Several modules (`record`, `wal`, `sstable`, `manifest`, `memtable`) are public for study, tests and tools and expose internals that are likely to change. `Error`, `RecoveryInfo`, `ReadMetrics`, `StorageMetrics` and `CompactionReport` are `#[non_exhaustive]`. `Options` is not, so adding an option breaks code that builds it without `..Options::default()`. The minimum Rust version is 1.89 (`rust-version`; `cargo check --all-targets` passes on 1.89.0, older versions were not tried).
 
 ## Project
 
-The package declares the MIT license but contains no license file. There is no continuous integration, and no automated dependency or vulnerability audit.
+The package is MIT licensed (see `LICENSE`). Continuous integration is configured in `.github/workflows` (format, lint, tests, documentation, minimum version; macOS and Windows as experimental), but it has not yet run on GitHub as of this writing. There is no scheduled fuzzing or sanitizer job and no automated dependency or vulnerability audit.
